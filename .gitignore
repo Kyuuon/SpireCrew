@@ -1,0 +1,7 @@
+.tools/
+tests/LobbyWire/.test/
+bin/
+obj/
+dist/
+*.user
+*.log

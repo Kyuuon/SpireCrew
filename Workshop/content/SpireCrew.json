@@ -1,0 +1,12 @@
+{
+  "id": "SpireCrew",
+  "name": "尖塔队友 · Spire Crew",
+  "author": "Spire Crew",
+  "version": "0.8.0",
+  "description": "多人选角时按 F7 添加 Agent，局内可授权真人接管、设置出牌节奏和查看队友手牌。Ctrl+F6 切换操作，Enter 在队伍中聊天。支持 QuickSL 联机读档。",
+  "has_pck": false,
+  "has_dll": true,
+  "affects_gameplay": true,
+  "min_game_version": "0.115.0",
+  "dependencies": []
+}

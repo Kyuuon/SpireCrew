@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Version>0.8.0</Version>
+    <TargetFramework>net9.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DebugType Condition="'$(Configuration)' == 'Release'">none</DebugType>
+    <DefaultItemExcludes>$(DefaultItemExcludes);.tools/**;dist/**</DefaultItemExcludes>
+    <GameDir Condition="'$(GameDir)' == ''">G:\SteamLibrary\steamapps\common\Slay the Spire 2</GameDir>
+    <GameData>$(GameDir)\data_sts2_windows_x86_64</GameData>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="src/**/*.cs" />
+    <Compile Include="tests/Smoke.cs;tests/InterfaceChecks.cs;tests/ControlChecks.cs;tests/QuickReload/*.cs" Condition="'$(CrewTest)' == 'Smoke'" />
+    <Compile Include="tests/Peer/*.cs" Condition="'$(CrewTest)' == 'Peer'" />
+    <Reference Include="sts2" HintPath="$(GameData)\sts2.dll" Private="false"/>
+    <Reference Include="GodotSharp" HintPath="$(GameData)\GodotSharp.dll" Private="false"/>
+    <Reference Include="0Harmony" HintPath="$(GameData)\0Harmony.dll" Private="false"/>
+  </ItemGroup>
+  <PropertyGroup Condition="'$(CrewTest)' == 'Smoke' Or '$(CrewTest)' == 'Peer'">
+    <DefineConstants>$(DefineConstants);CREW_SMOKE</DefineConstants>
+  </PropertyGroup>
+</Project>
