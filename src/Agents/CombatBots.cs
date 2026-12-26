@@ -3,6 +3,8 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Combat.History.Entries;
+using MegaCrit.Sts2.Core.Entities.Powers;
 using MegaCrit.Sts2.Core.Entities.Actions;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Entities.Creatures;
@@ -12,9 +14,11 @@ using MegaCrit.Sts2.Core.Entities.Potions;
 using MegaCrit.Sts2.Core.GameActions;
 using MegaCrit.Sts2.Core.GameActions.Multiplayer;
 using MegaCrit.Sts2.Core.Hooks;
+using MegaCrit.Sts2.Core.HoverTips;
 using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.MonsterMoves.Intents;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Game;
+using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Runs;
 using MegaCrit.Sts2.Core.ValueProps;
 
@@ -29,6 +33,53 @@ internal static class CombatBots
         AccessTools.Method(typeof(ActionQueueSynchronizer), "EnqueueAction")
             .CreateDelegate<Action<ActionQueueSynchronizer, GameAction, ulong>>();
     private static readonly Dictionary<Player, Turn> Turns = new();
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PowerModel,object> Shared = new();
+    public static bool SharedPower(PowerModel power) => Shared.TryGetValue(power,out _);
+    internal static bool Cooperative(CardModel card) => card.TargetType is TargetType.AllAllies or TargetType.AnyAlly ||
+        card.MultiplayerConstraint==CardMultiplayerConstraint.MultiplayerOnly;
+
+    // The native callback identifies the actual power and its source even
+    // when an ally aura lives only on the caster (e.g. Underworld).
+    [HarmonyPrefix,HarmonyPatch(typeof(Hook),nameof(Hook.AfterPowerAmountChanged))]
+    private static void Applied(PowerModel power,decimal amount,CardModel? cardSource)
+    {
+        if (amount<=0 || power.Owner?.Player is not {} owner || power.TypeForCurrentAmount!=PowerType.Buff ||
+            cardSource==null || !Cooperative(cardSource)) return;
+        Shared.GetOrCreateValue(power);
+        if (LocalPlayers.Count>0 && power.IsVisible)
+            CrewPanel.SystemLine($"{TeamChat.Name(owner.NetId)} · {Text(()=>power.Title.GetFormattedText())} ×{power.DisplayAmount}");
+        foreach (var (player,turn) in Turns)
+        {
+            if (player==cardSource.Owner || (owner!=cardSource.Owner && player!=owner)) continue;
+            turn.TeamChanged=turn.Recheck=true;
+        }
+    }
+
+    internal static string Mark(Creature enemy)
+    {
+        // The same letter stays on the same creature through deaths and summons.
+        uint n=enemy.CombatId ?? 0;
+        string mark="";
+        do { mark=(char)('A'+n%26)+mark; n/=26; } while(n>0);
+        return mark;
+    }
+
+    private static string EnemyName(Creature enemy)
+    {
+        var name=Text(()=>enemy.Name);
+        if (enemy.CombatState is not {} state) return name;
+        var alive=state.Enemies.Where(e=>e.IsAlive).ToArray();
+        if (alive.Length<2) return name;
+        string side="";
+        if (NCombatRoom.Instance is {} room)
+        {
+            var nodes=alive.Select(e=>room.GetCreatureNode(e)).Where(n=>n?.Hitbox!=null)
+                .OrderBy(n=>n!.GetTopOfHitbox().X).ToArray();
+            if (nodes.Length==alive.Length)
+                side=nodes[0]!.Entity==enemy ? "最左" : nodes[^1]!.Entity==enemy ? "最右" : "";
+        }
+        return side+Mark(enemy)+"·"+name;
+    }
 
     private static CombatManager Combat => CombatManager.Instance;
     private static ActionQueueSynchronizer Sync => RunManager.Instance.ActionQueueSynchronizer;
@@ -144,7 +195,7 @@ internal static class CombatBots
         public readonly int Number = player.PlayerCombatState!.TurnNumber;
         private readonly PlayerCombatState state = player.PlayerCombatState!;
         public bool Current => player.PlayerCombatState == state && state.TurnNumber == Number;
-        public bool Finished, Counted, Recheck;
+        public bool Finished, Counted, Recheck, TeamChanged;
         public int Actions => executed.Count;
         private GameAction? pending;
         private readonly HashSet<GameAction> manual = [];
@@ -179,23 +230,37 @@ internal static class CombatBots
 
         public Option[] Options() => Capture(player);
 
-        public void ReplacePlan(Option[] available,string answer)
+        public CardModel? Upcoming
         {
-            if (Finished || Ending || !Current || Manual.Controls(player.NetId) || Crew.Paused(Slot)) return;
+            get
+            {
+                if (Finished || !Current || Crew.Paused(Slot) || Manual.Controls(player.NetId)) return null;
+                if (dispatched?.Item is CardModel sentCard && (sent!=null || pending is PlayCardAction) && Cooperative(sentCard)) return sentCard;
+                if (plan==null) return null;
+                foreach (var move in plan)
+                    if (options[move.Index].Item is CardModel card && Cooperative(card) &&
+                        state.Hand.Cards.Contains(card)) return card;
+                return null;
+            }
+        }
+
+        public bool ReplacePlan(Option[] available,string answer)
+        {
+            if (Finished || Ending || !Current || Manual.Controls(player.NetId) || Crew.Paused(Slot)) return false;
             Cancel();
             // Invalid at decision time is a model error. A legal move that
             // becomes stale while the team plays needs a fresh snapshot.
             if (Parse(answer, available) is not { } moves)
             {
                 Fail("模型返回的战斗计划无效");
-                return;
+                return false;
             }
             options=available;
             plan=moves;
-            Crew.Get(Slot).Ready();
             Crew.Status(Slot,"计划就绪");
             remaining.Clear();
             foreach (var option in options) remaining.Add(option.Item);
+            return true;
         }
 
         private void Fail(string reason)
@@ -215,6 +280,7 @@ internal static class CombatBots
 
         private string Request()
         {
+            TeamChanged=false;
             options = Options();
             return Prompt + Describe(player, options);
         }
@@ -228,7 +294,10 @@ internal static class CombatBots
             var live = Options();
             var before = atEnd;
             atEnd = live;
-            if (!live.Any(o => o.Item is CardModel && o.NewOpportunity(before))) return;
+            bool support=TeamChanged;
+            TeamChanged=false;
+            if (!live.Any(o => o.Item is CardModel && (o.NewOpportunity(before) ||
+                support && o.Playable && o.Targets.Count>0))) return;
             atEnd = null;
             Dispatch(new UndoEndPlayerTurnAction(player, Number));
         }
@@ -285,8 +354,8 @@ internal static class CombatBots
             if (plan == null)
             {
                 if (!Crew.Decide(Slot, this, "combat", Request, out var answer)) return;
-                ReplacePlan(options, answer);
-                if (plan == null) return;
+                if (!ReplacePlan(options,answer) || plan==null) return;
+                Crew.Accept(Slot);
             }
             var config = Crew.Config(Slot);
             var first = lastPlay == 0;
@@ -294,7 +363,8 @@ internal static class CombatBots
             if (Environment.TickCount64 - (first ? Started : lastPlay) < wait &&
                 !Pacing.HumansDone(RunManager.Instance.DebugOnlyGetState())) return;
             var live = Options();
-            if (live.Any(o => !remaining.Contains(o.Item) || o.NewOpportunity(options)))
+            if (live.Any(o => !remaining.Contains(o.Item) || o.NewOpportunity(options) ||
+                TeamChanged && o.Item is CardModel && o.Playable && o.Targets.Count>0))
             {
                 plan = null;
                 return;
@@ -513,12 +583,15 @@ internal static class CombatBots
         catch { return ""; } // Some modded cards have no localization.
     }
 
-    public static string Describe(Player player) => Describe(player, Capture(player));
+    internal static DamageReceivedEntry? Highlight(Player player) => Combat.History.Entries.OfType<DamageReceivedEntry>()
+        .Where(h=>h.Dealer?.Player is {} actor && actor!=player && h.Receiver.IsEnemy &&
+            h.Result.UnblockedDamage>0 && (h.HappenedThisTurn(player.Creature.CombatState) || h.HappenedLastPlayerTurn(player)))
+        .MaxBy(h=>h.Result.UnblockedDamage);
 
-    private static void DescribeAlly(StringBuilder b, Player ally)
+    private static void DescribeAlly(StringBuilder b, Player ally,HashSet<string> descriptions)
     {
         if (ally.PlayerCombatState is not { } state) return;
-        b.Append($" energy={state.Energy} stars={state.Stars} ready={Combat.IsPlayerReadyToEndTurn(ally)}");
+        b.Append($" energy={state.Energy} stars={state.Stars}");
         b.Append(" hand (for coordination only)=[");
         foreach (var card in state.Hand.Cards)
         {
@@ -526,30 +599,45 @@ internal static class CombatBots
             {
                 var cost = card.EnergyCost.CostsX ? "X" : card.EnergyCost.GetAmountToSpend().ToString();
                 var stars = card.HasStarCostX ? "X" : card.GetStarCostWithModifiers().ToString();
-                b.Append($"{card.Id.Entry}{(card.IsUpgraded ? "+" : "")} cost={cost} stars={stars}");
-                if (!card.CanPlay()) b.Append(" currently-unplayable");
-                b.Append($" {Text(() => card.GetDescriptionForPile(PileType.Hand))} | ");
+                var key=card.Id.Entry+(card.IsUpgraded ? "+" : "");
+                b.Append($"{key}({cost}{(stars=="0" ? "" : "★"+stars)}{(card.CanPlay() ? "" : "不可用")})");
+                var desc=Text(()=>card.GetDescriptionForPile(PileType.Hand));
+                if (descriptions.Add(key+":"+desc)) b.Append(desc);
+                b.Append('|');
             }
             catch (Exception ex) { SpireCrewMod.Warn("读取队友牌 " + card.Id.Entry, ex); }
         }
         b.Append(']');
     }
 
-    private static string Describe(Player player, Option[] options)
+    public static string Describe(Player player, Option[]? options=null)
     {
         if (player.PlayerCombatState is not { } state || player.Creature.CombatState is not { } combat) return "";
+        options??=Capture(player);
         var b = new StringBuilder($"Turn={state.TurnNumber} energy={state.Energy} stars={state.Stars} draw={state.DrawPile.Cards.Count} discard={state.DiscardPile.Cards.Count}");
         if (state.OrbQueue.Capacity > 0) b.Append($" orbs={string.Join(',', state.OrbQueue.Orbs.Select(x => x.Id.Entry))}/{state.OrbQueue.Capacity}");
         if (state.Arrows.Count > 0) b.Append($" arrows={state.AvailableArrowCount}");
         bool viewHands = Crew.Config(LocalPlayers.Slot(player.NetId)).ViewHands;
+        HashSet<string> descriptions=[];
         foreach (var c in combat.Creatures.Where(c => c.IsAlive))
         {
             var role = c == player.Creature ? "self" : c.IsEnemy ? "enemy" : c.IsPet ? "pet" : "ally";
-            b.Append($"\n{role}={c.CombatId} {c.ModelId.Entry}");
+            string label=c.IsPlayer && c.Player is {} who ? TeamChat.PlayerName(who.NetId) :
+                c.IsEnemy ? EnemyName(c) : Text(()=>c.Name);
+            b.Append($"\n{role}={c.CombatId} {c.ModelId.Entry} 「{label}」");
             if (c != player.Creature) b.Append($" {c.CurrentHp}/{c.MaxHp}");
             b.Append($" block={c.Block}");
-            if (c.Powers.Count > 0) b.Append(' ').AppendJoin(',', c.Powers.Select(p => $"{p.Id.Entry}:{p.Amount}"));
-            if (viewHands && c != player.Creature && c.IsPlayer && c.Player is { } ally) DescribeAlly(b, ally);
+            foreach (var power in c.Powers)
+            {
+                b.Append($" {power.Id.Entry}:{power.Amount}");
+                if (SharedPower(power)) b.Append($"[配合 {Text(()=>power.HoverTips.OfType<HoverTip>().FirstOrDefault().Description)}]");
+            }
+            if (c != player.Creature && c.IsPlayer && c.Player is { } ally)
+            {
+                b.Append(Combat.IsPlayerReadyToEndTurn(ally) ? " 已结束" : " 行动中");
+                if (CurrentTurn(ally)?.Upcoming is {} next) b.Append($" 拟打「{Text(()=>next.Title)}」尚未生效");
+                if (viewHands) DescribeAlly(b, ally,descriptions);
+            }
             if (!c.IsEnemy) continue;
             if (!c.IsHittable || !Hook.ShouldAllowTargeting(combat, c, out _)) b.Append(" untargetable");
             foreach (var intent in c.Monster!.NextMove.Intents)

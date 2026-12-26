@@ -31,6 +31,7 @@ using MegaCrit.Sts2.Core.Entities.Players;
 using static SpireCrew.CombatBots;
 namespace SpireCrew;
 internal static class LocalPlayers {
+    public static int Count=>0;
     public static bool Owns(int slot) => false;
     public static bool IsSeat(ulong id) => false;
     public static bool Hosting => false;
@@ -42,8 +43,11 @@ internal static class SeatControl { public static bool Drives(int slot) => true;
 internal static class Pacing { public static bool HumansDone(MegaCrit.Sts2.Core.Runs.RunState? run) => false; }
 internal static class SpireCrewMod { public static void Warn(string source,Exception ex) => throw ex; }
 internal static class Manual { public static bool Controls(ulong id) => false; }
+internal static class TeamChat { public static string PlayerName(ulong id) => ""; public static string Name(ulong id) => ""; }
+internal static class CrewPanel { public static void SystemLine(string text) {} }
 internal static class ChoiceBots { public static bool Busy(Player player) => false; }
 internal static class Crew {
+    public static void Accept(int slot) => throw new Exception();
     public sealed class Seat { public void Ready() => throw new Exception(); }
     public static Seat Get(int i) => throw new Exception();
     public static void Status(int i, string s) => throw new Exception();

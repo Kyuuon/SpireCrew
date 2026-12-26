@@ -5,10 +5,10 @@ using System.Text.Json;
 namespace SpireCrew;
 
 internal sealed record Observation(string Session,int Seat,string Kind,string Options,object? State,
-    string[] Results,string? Message,SeatSettings Settings,string? Speaker=null,string[]? Team=null);
+    string[] Results,string? Message,SeatSettings Settings,string? Speaker=null,string[]? Team=null,bool Progress=true);
 
 internal sealed record Reply(long Id,JsonElement Action,string? Say,bool? Pause,
-    Usage? Usage,string? Model,string? Error,ModelSpec[]? Models);
+    Usage? Usage,string? Model,string? Error,ModelSpec[]? Models,string? Phase=null,int? Route=null);
 
 // One provider per game instance. The other end starts independently.
 // Godot dispatches these continuations on the main thread, including cancellation.
@@ -21,7 +21,7 @@ internal static class AgentLink
 #endif
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web);
     private static readonly CancellationTokenSource Lifetime=new();
-    private static readonly Dictionary<long,TaskCompletionSource<Reply>> Requests=[];
+    private static readonly Dictionary<long,(TaskCompletionSource<Reply> Result,Action<string>? Progress)> Requests=[];
     private static readonly SemaphoreSlim Writes=new(1);
     private static NamedPipeServerStream? pipe;
     private static long sequence;
@@ -89,14 +89,16 @@ internal static class AgentLink
                 {
                     if (line.Length>1_048_576) break;
                     var reply=JsonSerializer.Deserialize<Reply>(line,Json);
-                    if (reply!=null && Requests.TryGetValue(reply.Id,out var pending)) pending.TrySetResult(reply);
+                    if (reply==null || !Requests.TryGetValue(reply.Id,out var pending)) continue;
+                    if (reply.Phase is {} phase) pending.Progress?.Invoke(phase);
+                    else pending.Result.TrySetResult(reply);
                 }
             }
             catch (Exception) { if (ct.IsCancellationRequested) return; }
             finally
             {
                 pipe=null;
-                foreach (var pending in Requests.Values.ToArray()) pending.TrySetException(new IOException());
+                foreach (var pending in Requests.Values.ToArray()) pending.Result.TrySetException(new IOException());
                 if (!ct.IsCancellationRequested) Crew.Catalog([],"本机 Agent 未连接");
             }
             if (!ct.IsCancellationRequested) await Task.Delay(500);
@@ -111,12 +113,12 @@ internal static class AgentLink
         finally { Writes.Release(); }
     }
 
-    private static async Task<Reply> Request(string op,Observation? observation,CancellationToken token)
+    private static async Task<Reply> Request(string op,Observation? observation,CancellationToken token,Action<string>? progress=null)
     {
         var server=pipe ?? throw new IOException();
         long id=++sequence;
         var waiter=new TaskCompletionSource<Reply>(TaskCreationOptions.RunContinuationsAsynchronously);
-        Requests.Add(id,waiter);
+        Requests.Add(id,(waiter,progress));
         try
         {
             await Write(server,new {id,op,observation},token);
@@ -141,8 +143,26 @@ internal static class AgentLink
     public static async Task<Reply?> Play(Observation observation,PlayerSeat seat,CancellationToken ct)
     {
         using var timer=CancellationTokenSource.CreateLinkedTokenSource(ct,Lifetime.Token);
-        // A healthy but slow model must get a chance to finish on a retry.
-        timer.CancelAfter(TimeSpan.FromSeconds(18 << Math.Min(2,observation.Kind=="chat" ? 0 : seat.Failures)));
+        bool chat=observation.Kind=="chat";
+        int seconds=18 << Math.Min(2,chat ? 0 : seat.Failures);
+        timer.CancelAfter(TimeSpan.FromSeconds(seconds));
+        int stage=0;
+        void Progress(string phase)
+        {
+            // A phase may advance the deadline once. Repeated progress cannot
+            // keep a wedged request alive. Old players use the original timer.
+            if (timer.IsCancellationRequested) return;
+            var (next,limit,status)=phase switch {
+                "queued" => (1,120,"排队中"),
+                "thinking" => (2,seconds,"思考中"),
+                "retry" => (3,72,"服务端重试中"),
+                _ => (0,0,"")
+            };
+            if (next<=stage) return;
+            stage=next;
+            timer.CancelAfter(TimeSpan.FromSeconds(limit));
+            if (!chat) seat.Status=status;
+        }
         try
         {
             Reply? reply;
@@ -155,7 +175,7 @@ internal static class AgentLink
             }
             else
 #endif
-            reply=await Request("play",observation,timer.Token);
+            reply=await Request("play",observation,timer.Token,Progress);
             if (ct.IsCancellationRequested) return null;
             if (reply?.Usage is { Total:>=0 } u)
             {
@@ -174,7 +194,8 @@ internal static class AgentLink
         {
             if (!ct.IsCancellationRequested)
             {
-                if (observation.Kind!="chat") seat.Error=e is OperationCanceledException ? "外部玩家响应超时" : "本机 Agent 连接中断";
+                if (!chat) seat.Error=e is not OperationCanceledException ? "本机 Agent 连接中断" :
+                    stage==1 ? "本机排队超时" : stage==3 ? "服务端重试超时" : "外部玩家响应超时";
                 seat.Unknown++;
 #if CREW_SMOKE
                 Godot.GD.PrintErr("[CrewTest] "+e.Message);

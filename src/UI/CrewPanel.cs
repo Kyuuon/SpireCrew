@@ -156,6 +156,9 @@ internal static partial class CrewPanel
     public static void Clear()
     {
         lines.Clear();
+        records.Clear();
+        events=false;
+        if (channel!=null) channel.Text="队伍";
         voiceMessage=null;
         if (root==null) return;
         history.Clear(); PaintStream();
@@ -207,7 +210,7 @@ internal static partial class CrewPanel
         }
         else if (lastRoster.Length>0) { dirty=true; lastRoster=""; }
         var size=root!.GetViewportRect().Size;
-        float scale=Math.Min(1f,Math.Min(size.Y/528f,size.X/482f));
+        float scale=Math.Min(1f,Math.Min(size.Y/622f,size.X/540f));
         panel.Scale=new(scale,scale);
         if (dirty)
         {
@@ -217,6 +220,7 @@ internal static partial class CrewPanel
             Repaint();
         }
         UpdateChat();
+        UpdateTeamHud();
         if (panel.Visible) UpdateSettings(LocalPlayers.Owns(selected),n);
     }
 }

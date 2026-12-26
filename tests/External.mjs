@@ -94,12 +94,21 @@ function combat(id, player, { seat, options }) {
         }
     }
     // Leave the reader free to receive all seats while these timers overlap.
+    // A queue longer than the normal deadline, then a provider retry during
+    // inference. Neither phase may cause an overlapping replacement request.
+    const slow = seats === 1 && turn === 2;
+    if (slow) {
+        send({ id, phase: 'queued' });
+        setTimeout(() => send({ id, phase: 'thinking' }), 19000);
+        setTimeout(() => send({ id, phase: 'retry' }), 25000);
+    }
     const timer = setTimeout(() => {
         pending.delete(id);
         player.turn = turn;
         reply(id, { plays });
         ++replies;
-    }, 720);
+        if (slow) console.log('PASS 19s queue and 19s inference including provider retry without resubmission');
+    }, slow ? 38000 : 720);
     pending.set(id, { timer, player });
     peak = Math.max(peak, pending.size);
     console.log('combat seat=%d turn=%d pending=%d plays=%j', seat, turn, pending.size, plays);
@@ -138,7 +147,10 @@ try {
                     }
                     assert.equal(observation.session, lost.observation.session);
                     assert.deepEqual(observation.results, lost.observation.results);
-                    assert.ok(observation.options.startsWith(lost.observation.options));
+                    // The human ends turn while the silent request is in flight.
+                    // A retry must preserve our options and refresh the ally state.
+                    const expected = late ? lost.observation.options.replace(' 行动中', ' 已结束') : lost.observation.options;
+                    assert.equal(observation.options.split('\n上次请求')[0], expected);
                     assert.notEqual(id, lost.id);
                     if (!late) {
                         reply(lost.id, { plays: [] });

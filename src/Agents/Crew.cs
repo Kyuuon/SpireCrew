@@ -90,13 +90,26 @@ internal static partial class Crew
     public static void Save(int slot, SeatSettings s)
     {
         if (!LocalPlayers.Owns(slot)) return;
+        Apply(slot,s);
+        Persist();
+    }
+
+    internal static void ChangeTeam(Func<SeatSettings,SeatSettings> change)
+    {
+        for (int i=1;i<=LocalPlayers.Count;i++)
+            if (LocalPlayers.Owns(i)) Apply(i,change(Config(i)));
+        Persist();
+    }
+
+    private static void Apply(int slot, SeatSettings s)
+    {
         var old=Config(slot);
         s=s with {Name=CleanName(s.Name),StartDelayMs=Math.Clamp(s.StartDelayMs,0,15000),
             PlayDelayMs=Math.Clamp(s.PlayDelayMs,0,3000)};
         settings[LocalPlayers.LocalIndex(slot)] = s;
         var enabled=s.Follow & ~old.Follow;
         var seat=Get(slot);
-        if (!s.HearTeam) seat.Team.Clear();
+        if (old.HearTeam && !s.HearTeam) seat.Team.Clear();
         if (old.Model!=s.Model || old.Effort!=s.Effort || old.Tier!=s.Tier)
         {
             seat.Chat?.Cancel();
@@ -110,12 +123,16 @@ internal static partial class Crew
                 RunManager.Instance.EventSynchronizer.IsShared,
             _=>false
         }) seat.StopDecision();
+    }
+
+    private static void Persist()
+    {
         try
         {
             var file = Path.Combine(folder, "seats.json");
             File.WriteAllText(file + ".tmp", JsonSerializer.Serialize(settings));
             File.Move(file + ".tmp",file,true);
-            if (Models.Length>0) Notice = $"{Name(slot)} · 已保存";
+            if (Models.Length>0) Notice = "已保存";
         }
         catch (Exception e) { Notice = $"本次生效，写入设置失败 · {e.Message}"; }
     }
@@ -218,10 +235,24 @@ internal static partial class Crew
         a.Error=SpireCrewMod.Clip(reason,100);
         a.Status="等待重试";
         GD.Print($"[SpireCrew] slot={slot} retry={seconds}s reason={a.Error}");
-        if (a.Failures==1) CrewPanel.Toast($"{Name(slot)} · {a.Error} · 将自动重试");
+        if (a.Failures==1) CrewPanel.SystemLine($"{Name(slot)} · {a.Error}，将自动重试");
     }
 
     public static bool Retrying(int slot) => Get(slot).RetryAt>Environment.TickCount64;
+
+    internal static bool CanRetry(int slot) => LocalPlayers.Owns(slot) && !NeedsApproval &&
+        !QuickReload.Loading && !Paused(slot) && SeatControl.Driver(slot)==0 &&
+        !Manual.Controls(LocalPlayers.Id(slot)) && (Models.Length==0 || Get(slot) is { Current:not null } or { Failures:>0 });
+
+    internal static void Retry(int slot)
+    {
+        if (!CanRetry(slot)) return;
+        if (Models.Length==0) { AgentLink.Refresh(); return; }
+        var seat=Get(slot);
+        seat.StopDecision();
+        seat.RetryAt=0;
+        seat.Status="正在重试";
+    }
 
     public static bool Paused(int slot) => Get(slot).Paused;
     public static void Status(int slot,string text) => Get(slot).Status = text;
@@ -230,6 +261,14 @@ internal static partial class Crew
         var a = Get(slot);
         return $"{a.Tokens:N0}" + (a.Unknown > 0 ? "+" : "") + " tok";
     }
+    public static string Activity(int slot)
+    {
+        var a=Get(slot);
+        if (Manual.Controls(a.Id)) return "手动操作";
+        return a.Paused ? "已暂停" : NeedsApproval ? "待接入" : Models.Length==0 ? "等待连接" :
+            Retrying(slot) ? $"{(a.RetryAt-Environment.TickCount64+999)/1000} 秒后重试" : a.Status;
+    }
+
     public static string Snapshot(int slot)
     {
         var a = Get(slot);
@@ -238,9 +277,7 @@ internal static partial class Crew
         if (!LocalPlayers.Owns(slot)) return TokenText(slot);
 
         var timing = a.TurnCount == 0 ? "" : $" · 回合均 {a.TurnSeconds/a.TurnCount:0.0}s";
-        if (Manual.Controls(a.Id)) return $"手动操作   {TokenText(slot)}";
-        var status=a.Paused ? "已暂停" : NeedsApproval ? "待接入" : Models.Length==0 ? "等待连接" : a.Status;
-        return $"{status}   {TokenText(slot)}{timing}";
+        return $"{Activity(slot)}   {TokenText(slot)}{timing}";
     }
 
     public static void TurnEnded(int slot,double seconds)

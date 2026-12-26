@@ -1,11 +1,12 @@
 using Godot;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 
 namespace SpireCrew;
 
 internal static partial class CrewPanel
 {
     private record Message(ulong? Speaker,string Name,string Text,ulong At);
-    private static readonly Queue<Message> lines = new();
+    private static readonly Queue<Message> lines = new(), records=new();
 #if CREW_SMOKE
     internal static string Transcript => string.Join("\n",lines.Select(line=>line.Text));
 #endif
@@ -14,7 +15,8 @@ internal static partial class CrewPanel
     private static Control resize=null!;
     private static Control stream=null!, scrollback=null!;
     private static HBoxContainer compose=null!;
-    private static Button gear=null!, handBack=null!;
+    private static Button gear=null!, handBack=null!, channel=null!;
+    private static bool events;
     private static LineEdit input=null!;
     private static int colorVersion;
     private static ulong hoverUntil;
@@ -46,6 +48,15 @@ internal static partial class CrewPanel
         history.MouseFilter=Control.MouseFilterEnum.Stop;
         compose=Row(col,0);
         compose.MouseFilter=Control.MouseFilterEnum.Ignore;
+        channel=Btn(compose,"队伍",()=>{
+            events=!events;
+            channel.Text=events ? "记录" : "队伍";
+            RepaintHistory();
+            FocusChat();
+        });
+        channel.TooltipText="切换队伍对话和战局记录";
+        channel.AddThemeFontSizeOverride("font_size",16);
+        channel.Visible=false;
         handBack=Btn(compose,"",()=>Transfer(Manual.Slot));
         handBack.AddThemeStyleboxOverride("normal",SpeechGlass);
         handBack.AddThemeColorOverride("font_color",Amber);
@@ -126,6 +137,13 @@ internal static partial class CrewPanel
         if (root!=null) PaintStream();
     }
 
+    internal static void SystemLine(string text)
+    {
+        if (records.Count>=80) records.Dequeue();
+        records.Enqueue(new(null,"",text,Time.GetTicksMsec()));
+        if (root!=null && scrollback.Visible && events) RepaintHistory();
+    }
+
     public static void OnLine(ulong speaker,string name,string text)
     {
         if (lines.Count>=80) lines.Dequeue();
@@ -180,7 +198,11 @@ internal static partial class CrewPanel
             return;
         }
         if (!stream.IsVisibleInTree() || stream.Size.X<=0) return;
-        float y=stream.Size.Y;
+        // Leave room for the map's left-hand controls. Move the live text,
+        // not the saved window or its handle.
+        float left=NMapScreen.Instance is { IsOpen:true } ? Math.Max(0,68-stream.GlobalPosition.X) : 0;
+        float width=Math.Max(1,stream.Size.X-left);
+        float y=stream.Size.Y-4;
         float floor=Math.Max(0,y-(FontSize*1.55f+4)*recent.Count);
         long now=(long)Time.GetTicksMsec();
         foreach (var v in recent)
@@ -189,12 +211,12 @@ internal static partial class CrewPanel
             long age=now-v.GetMeta("at").AsInt64();
             if (age>10000) { v.Visible=false; continue; }
             if (y<=floor) { v.Position=new(0,-v.Size.Y-10); continue; }
-            if (v.Size.X!=stream.Size.X) v.Size=new(stream.Size.X,2);
-            float h=v.GetContentHeight()+3;
-            v.Size=new(stream.Size.X,h);
-            if(y-h < floor-6 && y<stream.Size.Y) { v.Position=new(0,-v.Size.Y-10); y=0; continue; }
+            if (v.Size.X!=width) v.Size=new(width,2);
+            float h=v.GetContentHeight()+Math.Max(5,FontSize*.25f);
+            v.Size=new(width,h);
+            if(y-h < floor-6 && y<stream.Size.Y-4) { v.Position=new(0,-v.Size.Y-10); y=0; continue; }
             y-=h;
-            v.Position=new(0,y);
+            v.Position=new(left,y);
             float alpha=Math.Clamp((10000-age)/750f,0,1);
             v.Modulate=new Color(1,1,1,alpha);
         }
@@ -211,7 +233,7 @@ internal static partial class CrewPanel
         double position=bar.Value;
         history.Clear();
         bool first=true;
-        foreach (var message in lines)
+        foreach (var message in events ? records : lines)
         {
             if (!first) history.Newline();
             first=false;
@@ -240,10 +262,11 @@ internal static partial class CrewPanel
             handBack.TooltipText=$"切回自己  {CrewKeys.SwitchKey}";
         }
         input.Visible=gear.Visible=hud;
+        channel.Visible=open && Prefs.Chat;
         compose.Visible=hud || handBack.Visible;
         compose.CustomMinimumSize=new(0,36);
         resize.Visible=open && !Prefs.ChatLocked;
-        bool showLog=Prefs.Chat && open && lines.Count>0;
+        bool showLog=Prefs.Chat && open && (lines.Count>0 || records.Count>0);
         if (showLog && !scrollback.Visible) RepaintHistory();
         scrollback.Visible=showLog;
         stream.Visible=!showLog;

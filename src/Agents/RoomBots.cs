@@ -30,7 +30,7 @@ namespace SpireCrew;
 // A bot acts as a remote peer. Game actions must go through RequestEnqueueActionMessage
 // because the host's RequestEnqueue would broadcast the host's ID as the action owner.
 [HarmonyPatch]
-internal static class RoomBots
+internal static partial class RoomBots
 {
     private static RunManager Game => RunManager.Instance;
     private static RunLocation Location => Game.RunLocationTargetedBuffer.CurrentLocation;
@@ -341,6 +341,8 @@ internal static class RoomBots
         public bool Opened, LeftShop, LeftAct;
         public RewardsSet? Terminal;
         public object[]? Choices;
+        public Ballot? Map;
+        public (ulong Speaker,int Choice)? Agreement;
         public Menu<Listing>? Menu;
         public Queue<Listing>? Cart;
         public Listing? Buying;
@@ -369,6 +371,7 @@ internal static class RoomBots
         public void ClearPlan()
         {
             visit.Menu = null;
+            visit.Agreement = null;
             visit.Choices = null;
             visit.Cart = null;
             Sphere?.Clicks.Clear();
@@ -436,7 +439,7 @@ internal static class RoomBots
                     Crew.Fail(Slot, "水晶球操作的坐标、工具或次数无效");
                     return;
                 }
-                Crew.Get(Slot).Ready();
+                Crew.Accept(Slot);
                 sphere.Clicks = new Queue<int[]>(clicks!);
             }
             var click = sphere.Clicks.Dequeue();
@@ -460,39 +463,49 @@ internal static class RoomBots
 
         private void Route()
         {
-            var sync = Game.MapSelectionSynchronizer;
-            if (sync.GetVote(player) != null) return;
-            var run = player.RunState;
-            var humanVotes = run.Players.Where(p => !LocalPlayers.IsSeat(p.NetId)).Select(sync.GetVote)
-                .OfType<MapVote>().Where(v => v.mapGenerationCount == sync.MapGenerationCount).ToArray();
-            if (humanVotes.Length == 0 &&
-                NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true, IsTraveling: false }) return;
-            var map = run.Map;
-            MapPoint[] points;
-            if (run.CurrentMapPoint is not { } from) points = [map.StartingMapPoint];
-            else if (from == map.BossMapPoint && map.SecondBossMapPoint != null) points = [map.SecondBossMapPoint];
-            else if (from.coord.row == map.GetRowCount() - 1) points = [map.BossMapPoint];
-            else points = MapTravel.GetTravelablePointsFrom(run, from).OrderBy(p => p.coord.col).ToArray();
-            if (points.Length == 0) return;
-            int index=0;
-            if (points.Length>1 && Follows(Follow.Route))
+            var sync=Game.MapSelectionSynchronizer;
+            var run=player.RunState;
+            var here=Visit;
+            if (sync.GetVote(player)!=null && here.Agreement==null) return;
+            if (!Voting(run)) return;
+            var live=Branches(run);
+            if (live.Length==0) return;
+            if (here.Map==null || !here.Map.Matches(live))
             {
-                var confirmed=MapVotes(sync);
-                index=HumanPick(p=>confirmed[run.GetPlayerSlotIndex(p)] is {} v && v.mapGenerationCount==sync.MapGenerationCount
-                    ? Array.FindIndex(points,x=>x.coord.Equals(v.coord)) : -1);
+                here.Map=new(player,live);
+                here.Agreement=null;
+            }
+            var ballot=here.Map;
+            int index=0;
+            if (live.Length>1 && Follows(Follow.Route))
+            {
+                index=HumanPick(p=>ballot.Vote(p));
                 if (index<0) return;
             }
-            else if (points.Length>1)
+            else if (here.Agreement is var (sender,choice))
             {
-                if (!Plan("map", "地图", points, i =>
-                    $"{points[i].coord.col + 1}列 {points[i].PointType} → {string.Join(',', points[i].Children.Select(p => p.PointType))} 真人投票数 {humanVotes.Count(v => v.coord.Equals(points[i].coord))}",
-                    out var pick)) return;
-                index=pick[0];
+                index=choice<0 && run.GetPlayer(sender) is {} speaker ? ballot.Vote(speaker) : choice;
+                if (index<0) { Crew.Status(Slot,"等约定的队友投票"); return; }
             }
-            var vote = new MapVote { coord = points[index].coord, mapGenerationCount = sync.MapGenerationCount };
-            Enqueue(new VoteForMapCoordAction(player, run.MapLocation, vote));
-            Crew.Record(Slot, $"地图投票 · 第 {vote.coord.col + 1} 列");
-            Crew.Status(Slot, $"地图已投票 · 第 {vote.coord.col + 1} 列");
+            else if (live.Length>1)
+            {
+                if (Crew.Get(Slot).Chat!=null) return;
+                if (!Crew.Decide(Slot,ballot,"map",() =>
+                    $"ROOM map slot={Slot} count={live.Length}\n{ballot.Describe(Crew.Config(Slot).Map)}\naction = [编号]，单选，按约定投票，不可跳过。",
+                    out var text)) return;
+                if (Crew.ParseIndexes(text,1,1,live.Length) is not [var pick])
+                {
+                    Crew.Fail(Slot,"地图选择无效");
+                    return;
+                }
+                Crew.Accept(Slot);
+                index=pick;
+            }
+            here.Agreement=null;
+            if (ballot.Vote(player)==index) return;
+            var vote=new MapVote {coord=live[index].coord,mapGenerationCount=sync.MapGenerationCount};
+            Crew.Status(Slot,"等待投票确认");
+            Enqueue(new VoteForMapCoordAction(player,run.MapLocation,vote));
         }
 
         private bool Event()
@@ -727,7 +740,7 @@ internal static class RoomBots
             var plan = Crew.ParseIndexes(text, optional ? 0 : 1, Math.Max(n, 1), count);
             if (plan is [var index] && index >= n)
             {
-                Crew.Get(Slot).Ready();
+                Crew.Accept(Slot);
                 Discard(menu.Drops[index - n]);
                 return false;
             }
@@ -736,7 +749,7 @@ internal static class RoomBots
                 Crew.Fail(Slot, $"{label}选择无效");
                 return false;
             }
-            Crew.Get(Slot).Ready();
+            Crew.Accept(Slot);
             picks = plan.Select(i => menu.Items[i]).ToArray();
             return true;
         }
@@ -761,7 +774,7 @@ internal static class RoomBots
                 Crew.Fail(Slot, $"{label}选择无效");
                 return false;
             }
-            Crew.Get(Slot).Ready();
+            Crew.Accept(Slot);
             result = picks;
             Crew.Status(Slot, label + " · " + (picks.Length == 0 ? "放弃" : string.Join(",", picks)));
             return true;

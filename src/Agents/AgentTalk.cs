@@ -54,9 +54,11 @@ internal static partial class Crew
         {
             if (!LocalPlayers.Owns(i) || target!=0 && i!=target || !local && !Config(i).HearTeam) continue;
             var seat=Get(i);
-            if (!local && (target==0 || seat.Chat!=null || Environment.TickCount64<seat.NextMention))
+            if (target==0 && (!local || !Config(i).Respond) ||
+                !local && (seat.Chat!=null || Environment.TickCount64<seat.NextMention))
             {
-                seat.Team.Add($"{speaker} · {text}");
+                seat.Team.Add($"{speaker ?? TeamChat.PlayerName(sender)} · {text}");
+                if (seat.Current?.Kind=="map") seat.StopDecision();
                 continue;
             }
             if (Manual.Slot==i || SeatControl.Driver(i)!=0) continue;
@@ -86,18 +88,32 @@ internal static partial class Crew
             var turn=CombatBots.CurrentTurn(player);
             var actions=turn?.Actions;
             var hand=turn?.Options();
-            string state=player==null ? LocalPlayers.Character(slot) : CombatBots.Describe(player);
-            var reply=await Exchange(slot,a,"chat",$"paused={a.Paused} turn={turn?.Reply() ?? "none"} {state}",text,cts.Token,speaker);
+            var ballot=RoomBots.ChatBallot(player);
+            string state=player==null ? LocalPlayers.Character(slot) : CombatBots.Describe(player,hand);
+            var reply=await Exchange(slot,a,"chat",$"paused={a.Paused} turn={turn?.Reply() ?? "none"} {state}",text,cts.Token,
+                speaker ?? TeamChat.PlayerName(sender),ballot?.Describe(Config(slot).Map));
             if (reply==null || cts.IsCancellationRequested) return;
-            if (speaker!=null && !SeatControl.CanControl(slot,sender)) return;
+            if (speaker!=null && !SeatControl.CanControl(slot,sender))
+            {
+                if (reply.Route==null) Speak(a,reply.Say);
+                return;
+            }
             if (reply.Pause is bool pause)
             {
                 a.Chat=null;
                 if (run==null) Pause(slot,pause);
                 else SeatControl.Pause(slot,pause);
             }
-            if (!a.Paused && turn!=null && turn==CombatBots.CurrentTurn(player) && turn.Actions==actions && hand!=null && reply.Action.ValueKind==JsonValueKind.Object)
-                turn.ReplacePlan(hand,reply.Action.GetRawText());
+            if (reply.Route is int route)
+            {
+                if (!a.Paused && ballot!=null) Speak(a,ballot.Commit(slot,sender,route));
+                return;
+            }
+            if (reply.Action.ValueKind==JsonValueKind.Object &&
+                (a.Paused || turn==null || turn!=CombatBots.CurrentTurn(player) || turn.Actions!=actions || hand==null ||
+                 !turn.ReplacePlan(hand,reply.Action.GetRawText()))) return;
+            if (reply.Action.ValueKind==JsonValueKind.Object) a.Ready();
+            Speak(a,reply.Say);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) {}
         catch (Exception ex) { SpireCrewMod.Warn("对话",ex); }

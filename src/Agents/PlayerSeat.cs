@@ -22,6 +22,8 @@ internal sealed class PlayerSeat(ulong id)
     public double TurnSeconds;
     public CancellationTokenSource? Chat;
     public Pending? Current;
+    public string? Line;
+    public object? Highlight;
     public (int Floor,int HP,int Gold,int Relics)? Last;
 
     // Chat and gameplay can overlap. Only acknowledge facts actually seen
@@ -78,6 +80,7 @@ internal static partial class Crew
     {
         action="";
         var a=Get(slot);
+        a.Line=null;
         if (Manual.Controls(a.Id) || a.Paused || !LocalPlayers.Owns(slot) || !SeatControl.Drives(slot) ||
             NeedsApproval || Models.Length==0 || Retrying(slot)) return false;
         var pending=a.Current;
@@ -99,10 +102,26 @@ internal static partial class Crew
             return false;
         }
         action=reply.Action.GetRawText();
+        if (kind!="map") a.Line=reply.Say;
         return true;
     }
 
-    private static object? Observe(int slot,PlayerSeat a)
+    // Only publish speech for a plan which passed the same validation as its action.
+    internal static void Accept(int slot)
+    {
+        var seat=Get(slot);
+        seat.Ready();
+        Speak(seat,seat.Line);
+        seat.Line=null;
+    }
+
+    private static void Speak(PlayerSeat seat,string? text)
+    {
+        if (text?.Trim() is {Length:>0} line)
+            TeamWire.Send(seat.Id,SpireCrewMod.Clip(line.ReplaceLineEndings(" "),240));
+    }
+
+    private static object? Observe(int slot,PlayerSeat a,string? routes)
     {
         var player=run?.GetPlayer(a.Id);
         object? state=null;
@@ -113,7 +132,7 @@ internal static partial class Crew
                 Record(slot,$"observed floor={now.Floor} HP {before.HP}->{now.HP} gold {before.Gold}->{now.Gold} relics {before.Relics}->{now.Relics}");
             a.Last=now;
             state=new {
-                floor=now.Floor, room=run.CurrentRoom?.GetType().Name, character=player.Character.Id.Entry,
+                floor=now.Floor, room=run.CurrentRoom?.GetType().Name, character=player.Character.Id.Entry, routes,
                 hp=now.HP, maxHP=player.Creature.MaxHp, gold=now.Gold,
                 relics=player.Relics.Select(r=>r.Id.Entry),
                 potions=player.PotionSlots.Select(p=>p?.Id.Entry),
@@ -123,7 +142,7 @@ internal static partial class Crew
         return state;
     }
 
-    private static async Task<Reply?> Exchange(int slot,PlayerSeat a,string kind,string options,string? message,CancellationToken token,string? speaker=null)
+    private static async Task<Reply?> Exchange(int slot,PlayerSeat a,string kind,string options,string? message,CancellationToken token,string? speaker=null,string? routes=null)
     {
         if (QuickReload.Loading || Manual.Controls(a.Id) || !LocalPlayers.Owns(slot) || SeatControl.Driver(slot)!=0 || LocalPlayers.LocalIndex(slot)>Math.Max(resumed,LocalPlayers.Requested)) return null;
         var config=Config(slot);
@@ -135,8 +154,11 @@ internal static partial class Crew
             a.Error="请重新选择可用的模型和档位";
             return null;
         }
-        var observation=new Observation(a.Session,slot,kind,options,Observe(slot,a),a.Results.ToArray(),message,config with {Name=Name(slot)},
-            speaker,config.HearTeam && a.Team.Count>0 ? a.Team.ToArray() : null);
+        var highlight=kind=="combat" && config.Highlights && run?.GetPlayer(a.Id) is {} player ? CombatBots.Highlight(player) : null;
+        if (highlight!=null && highlight!=a.Highlight)
+            options+=$"\nHighlight 可简短点评或沉默。{TeamChat.PlayerName(highlight.Dealer!.Player!.NetId)} 对 {CombatBots.Mark(highlight.Receiver)}·{highlight.Receiver.Name} 造成 {highlight.Result.UnblockedDamage} 点未格挡伤害。";
+        var observation=new Observation(a.Session,slot,kind,options,Observe(slot,a,routes),a.Results.ToArray(),message,config with {Name=Name(slot)},
+            speaker,a.Team.Count>0 ? a.Team.ToArray() : null);
         long facts=a.Results.Position, messages=a.Team.Position;
         long start=Stopwatch.GetTimestamp();
         var reply=await AgentLink.Play(observation,a,token);
@@ -146,13 +168,9 @@ internal static partial class Crew
         Metric(slot,"inference",Stopwatch.GetElapsedTime(start).TotalSeconds,reply==null ? "failed" : "ok");
         if (reply!=null)
         {
+            if (highlight!=null) a.Highlight=highlight;
             a.Results.Acknowledge(facts);
             a.Team.Acknowledge(messages);
-        }
-        if (reply?.Say?.Trim() is {Length:>0} line)
-        {
-            line=SpireCrewMod.Clip(line.ReplaceLineEndings(" "),240);
-            TeamWire.Send(a.Id,line);
         }
         return reply;
     }

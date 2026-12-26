@@ -18,8 +18,10 @@ test('multiple seats, dialogue, actions, cancellation and release over one pipe'
   const seats = new Map(), releases = []
   const player = {
     models: async () => [{ id: 'mock' }],
-    play({ session, model, prompt, outputSchema, signal }) {
+    play({ session, model, prompt, outputSchema, signal, progress }) {
       assert.equal(model, 'mock')
+      progress('queued')
+      progress('thinking')
       const work = Promise.withResolvers()
       signal.addEventListener('abort', () => work.reject(signal.reason))
       seats.set(session, { ...work, signal, outputSchema, state: JSON.parse(prompt.split('\n').at(-1)) })
@@ -80,6 +82,14 @@ test('multiple seats, dialogue, actions, cancellation and release over one pipe'
       assert.equal(result.action, undefined)
     } else assert.deepEqual(result.action, [1])
   }
+  send({ id: 6, op: 'play', observation: { session:'alpha', seat:1, kind:'chat', progress:true,
+    state:{ routes:'0 第1列商店' }, message:'跟我投', settings:{model:'mock'} } })
+  assert.deepEqual(await read(), {id:6,phase:'queued'})
+  assert.deepEqual(await read(), {id:6,phase:'thinking'})
+  const ballot = seats.get('alpha')
+  assert.equal(ballot.outputSchema.properties.route.minimum, -1)
+  ballot.resolve({ text:'{"route":-1,"say":null,"pause":null}' })
+  assert.deepEqual(await read(), {id:6,route:-1})
   send({ op: 'end', session: 'alpha' })
   await sync()
   assert.deepEqual(releases, ['alpha'])

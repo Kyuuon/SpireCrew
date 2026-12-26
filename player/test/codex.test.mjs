@@ -47,6 +47,58 @@ function mock(t, options = {}) {
 
 const seat = { session: 'game-1/seat-1', model: 'alpha', effort: 'low', tier: 'default', prompt: 'first' }
 
+test('one login bounds bursts, backs off on retry and removes cancelled tickets', async t => {
+  const { player, calls, event, finish } = mock(t)
+  const phases = Array.from({ length: 6 }, () => [])
+  const jobs = phases.map((log, i) => player.play({ ...seat, session: 'slot' + i, progress: p => log.push(p) }))
+  await setImmediate()
+  assert.equal(calls('turn/start').length, 3)
+  assert.deepEqual(phases[3], ['queued'])
+  event('error', { threadId:'s1', turnId:'t1', willRetry:true, error:{message:'429'} })
+  event('error', { threadId:'s1', turnId:'other', willRetry:true })
+  assert.deepEqual(phases[0], ['queued','thinking','retry'])
+  await Promise.all([player.forget('slot3'),assert.rejects(jobs[3], {name:'AbortError'})])
+  finish('s3','t3','ok')
+  await setImmediate()
+  assert.equal(calls('turn/start').length, 3)
+  finish('s2','t2','ok')
+  await setImmediate()
+  assert.deepEqual(phases[3], ['queued'])
+  assert.deepEqual(phases[4], ['queued','thinking'])
+  assert.deepEqual(phases[5], ['queued'])
+  finish('s1','t1','ok')
+  await setImmediate()
+  finish('s4','t4','ok')
+  finish('s5','t5','ok')
+  await Promise.all(jobs.filter((_,i) => i !== 3))
+  for (const n of [6,7]) {
+    const job = player.play(seat)
+    await setImmediate()
+    finish('s6','t'+n,'ok')
+    await job
+  }
+  const recovered = [0,1,2].map(i => player.play({...seat,session:'slot'+i}))
+  await setImmediate()
+  assert.equal(calls('turn/start').length,10)
+  for (let i=0;i<3;i++) finish('s'+(i+1),'t'+(i+8),'ok')
+  await Promise.all(recovered)
+})
+
+test('deck and relics only repeat on change or a new thread', async t => {
+  const { player, calls, finish, event } = mock(t)
+  const lengths = []
+  for (const [index,loadout] of ['deck1','deck1','deck2','deck2'].entries()) {
+    if (index === 3) event('thread/closed',{ threadId:'s1' })
+    const pending = player.play({ ...seat, loadout })
+    await setImmediate()
+    const { threadId,input } = calls('turn/start').at(-1).params
+    lengths.push(input[0].text.includes(loadout))
+    finish(threadId,'t'+(index+1),'ok')
+    await pending
+  }
+  assert.deepEqual(lengths, [true,false,true,true])
+})
+
 test('account gate and current paginated model capabilities', async t => {
   const { player, calls } = mock(t, {
     'model/list': ({ id, params: { cursor } }, ack) => ack(id, {

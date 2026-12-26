@@ -141,6 +141,22 @@ internal static partial class CrewPanel
         await Task.Delay(250);
         Check(Crew.Config(1).Style==original,"strategy saved on leaving page");
         Check(pages[0].Visible,"return by pointer");
+        Click(batch);
+        await Task.Delay(300);
+        Check(bulk && !nickname.IsVisibleInTree() && !style.IsVisibleInTree(),"bulk settings exclude personal preferences");
+        var first=Crew.Config(1);
+        var other=Crew.Config(2);
+        playDelay.EmitSignal(OptionButton.SignalName.ItemSelected,3);
+        Check(Crew.Config(1)==(first with {PlayDelayMs=1000}) && Crew.Config(2)==(other with {PlayDelayMs=1000}),
+            "only changed fields copied");
+        preset.EmitSignal(OptionButton.SignalName.ItemSelected,2);
+        Check(Selection.All(c=>c is {Map:MapView.Full,ViewHands:true,Highlights:true,Respond:true}),"immersive team preset");
+        await Task.Delay(200);
+        await Shot("batch");
+        preset.EmitSignal(OptionButton.SignalName.ItemSelected,1);
+        playDelay.EmitSignal(OptionButton.SignalName.ItemSelected,2);
+        Click(pageBack);
+        Check(!bulk && Crew.Config(1)==first && Crew.Config(2)==other,"team preset leaves personal configuration intact");
         for (int i=1;i<=3;i++)
         {
             Click(tabs[i]);
@@ -230,6 +246,18 @@ internal static partial class CrewPanel
         Clear();
         TeamChat.Display(LocalPlayers.Id(2),"我来叠甲，这轮不用担心我。");
         TeamChat.Display(LocalPlayers.Id(1),"先集火右边，留一张防御。");
+    }
+
+    internal static async Task CheckRetryButton()
+    {
+        Toggle();
+        seats[0].EmitSignal(BaseButton.SignalName.Pressed);
+        await Task.Delay(350);
+        if (!retry.IsVisibleInTree() || retry.Disabled || !take.Visible || !wait.Visible)
+            throw new Exception("Retry hidden during a pending request");
+        root.GetViewport().GetTexture().GetImage().SavePng("user://retry.png");
+        retry.EmitSignal(BaseButton.SignalName.Pressed);
+        Toggle();
     }
 
     internal static void SampleEffects(bool enabled)

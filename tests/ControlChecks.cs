@@ -80,13 +80,33 @@ internal static partial class Smoke
         TestKeyboard.Press(Key.F6,ctrl:true);
         Check(Manual.Slot==0,"return to own player");
         Crew.Pause(1,false);
+        var ballot=RoomBots.ChatBallot(bot)!;
+        Check(ballot.Describe(MapView.Full).Contains("本幕") && ballot.Describe(MapView.Routes).Contains("最短步数") &&
+              !ballot.Describe(MapView.Nearby).Contains("最短步数"),"map detail levels");
+        if (requested>1)
+        {
+            var follower=state.GetPlayer(LocalPlayers.Id(2))!;
+            Crew.Pause(2,false);
+            ChatAnswer="""{"route":-1,"say":"already voted"}""";
+            TeamChat.Send("@2 这次跟我投");
+            await Task.Delay(450);
+            Check(CrewPanel.Transcript.Contains("这次跟") && !CrewPanel.Transcript.Contains("already voted") &&
+                RoomBots.Confirmed(follower)==null,"agreement waits for the real human vote");
+            NGame.Instance!.GetViewport().GetTexture().GetImage().SavePng("user://map-votes.png");
+        }
         map.OnMapPointSelectedLocally(point);
         await Until(()=>run.ActionQueueSynchronizer.CombatState==ActionSynchronizerCombatState.PlayPhase,"entered combat");
+        Check(ballot.Commit(1,me.NetId,0)==null,"map agreement expired after travel");
         await Task.Delay(600);
         var ui=NCombatRoom.Instance!.Ui;
         var original=me.PlayerCombatState!.Hand.Cards.ToArray();
         var session=Crew.Get(1).Session;
         Check(Crew.Get(1).Current!=null,"model request pending");
+        var originalRequest=Crew.Get(1).Current;
+        Check(Crew.CanRetry(1),"manual retry available during inference");
+        await CrewPanel.CheckRetryButton();
+        await Until(()=>Crew.Get(1).Current is {} next && next!=originalRequest,"request replaced manually");
+        Check(Crew.Get(1).Session==session,"manual retry kept the same seat");
         Check(Manual.Switch(1),"take combat seat");
         delayed.SetResult("""{"action":{"plays":[]},"say":"stale message"}""");
         await Task.Delay(600);
@@ -145,6 +165,11 @@ internal static partial class Smoke
             await Task.Delay(450);
             Check(resumed==2 && !Crew.Paused(1) && !manager.IsPlayerReadyToEndTurn(human) &&
                 Crew.Get(1).TurnCount==1,"one undo per grant, no loop or duplicate turn count");
+            var source=manager.DebugOnlyGetState()!.CreateCard<MegaCrit.Sts2.Core.Models.Cards.Underworld>(human);
+            await PowerCmd.Apply<MegaCrit.Sts2.Core.Models.Powers.UnderworldPower>(
+                new MegaCrit.Sts2.Core.GameActions.Multiplayer.ThrowingPlayerChoiceContext(),human.Creature,1,human.Creature,source,true);
+            Check(CombatBots.Describe(bot).Contains("[配合"),"active team effect described to agent");
+            await Until(()=>resumed==3 && manager.IsPlayerReadyToEndTurn(bot),"team aura reopens an automatic end with playable cards");
         }
         finally { manager.PlayerUnendedTurn-=OnResume; }
     }

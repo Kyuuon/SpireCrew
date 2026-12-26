@@ -2,6 +2,8 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Models.Potions;
 using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Rooms;
@@ -47,6 +49,42 @@ internal static partial class Smoke
     private static readonly Dictionary<string,string> Goals=[];
     private static readonly HashSet<string> Observed=[];
     private static int supportAttempt;
+    private static Task? samplePowers;
+    private static async Task SamplePowers(CombatState state)
+    {
+        var caster=state.Players[1];
+        Crew.Rename(LocalPlayers.Slot(caster.NetId),"路过的七海不想上班");
+        var context=new ThrowingPlayerChoiceContext();
+        if (state.Enemies.Count==1)
+            await CreatureCmd.Add(state.Enemies[0].Monster!.CanonicalInstance.ToMutable(),state);
+        foreach(var player in state.Players)
+        {
+            var creature=player.Creature;
+            await PowerCmd.Apply<StrengthPower>(context,creature,3,creature,null,true);
+            await PowerCmd.Apply<DexterityPower>(context,creature,2,creature,null,true);
+        }
+        var source=state.CreateCard<MegaCrit.Sts2.Core.Models.Cards.Underworld>(caster);
+        var buff=await PowerCmd.Apply<UnderworldPower>(context,caster.Creature,1,caster.Creature,source,true);
+        Check(buff!=null && CombatBots.SharedPower(buff),"native team buff recognized");
+        var description=CombatBots.Describe(caster);
+        Check(state.Enemies.All(e=>description.Contains(CombatBots.Mark(e)+"·"+e.Name)) &&
+            state.Enemies.Select(CombatBots.Mark).Distinct().Count()==state.Enemies.Count,"matching distinct target names");
+        await Task.Delay(340);
+        var rows=NRun.Instance!.GlobalUi.MultiplayerPlayerContainer.GetChildren()
+            .OfType<MegaCrit.Sts2.Core.Nodes.Multiplayer.NMultiplayerPlayerState>().ToArray();
+        Check(rows.All(r=>r.GetNode<HBoxContainer>("CrewPowers").GetChildCount()>=2),"every player has icons");
+        var icon=rows.Single(r=>r.Player==caster).GetNode<HBoxContainer>("CrewPowers").GetChild<Control>(0);
+        Check(icon.GetChild<TextureRect>(0).Size.X<=icon.Size.X && icon.GetChild<TextureRect>(0).Size.Y<=icon.Size.Y,"icon fits native row");
+        Check(rows.All(r=>r.GetNode<HBoxContainer>("TopInfoContainer").GetChildren().OfType<Control>()
+            .Where(c=>c.Visible).All(c=>c.GetGlobalRect().End.X<r.GetNode<HBoxContainer>("CrewPowers").GlobalPosition.X)),
+            "long name and native counters clear of status icons");
+        icon.EmitSignal(Control.SignalName.MouseEntered);
+        await Task.Delay(350);
+        var view=NGame.Instance!.GetViewport().GetTexture().GetImage();
+        Log($"hover tip {view.SavePng("user://buffs.png")}");
+        icon.EmitSignal(Control.SignalName.MouseExited);
+        await Task.Delay(140);
+    }
     private static readonly TaskCompletionSource<string> delayed=new(TaskCreationOptions.RunContinuationsAsynchronously);
     public static Task<string> FixtureReply(Observation request) =>
         control && !rooms && request.Kind=="combat" && request.Seat==1 && !delayed.Task.IsCompleted
@@ -291,6 +329,7 @@ internal static partial class Smoke
                 Log($"enemy transition #{finished} round={s.RoundNumber} elapsed={Time.GetTicksMsec() - turnAt}ms");
             };
             if (control) Crew.Pause(1,true);
+            if (control && !rooms && requested>1) Crew.Pause(2,true);
             ready = true;
             Log("host ready");
             if (ui) checkingUi=CrewPanel.CheckInterface();
@@ -345,6 +384,7 @@ internal static partial class Smoke
                 turnAt = now;
                 if (ui && round == 1)
                 {
+                    samplePowers=SamplePowers(fight);
                     ChatAnswer="{}";
                     TeamChat.Send("@2 我先打左边");
                     if (Crew.Paused(2)) throw new Exception("plain speech changed pause");
@@ -364,6 +404,8 @@ internal static partial class Smoke
                 submitted = false;
                 Log($"turn={round} players={state.Players.Count} enemies={string.Join(",", fight.Enemies.Select(c => c.CurrentHp))}");
             }
+            if (samplePowers?.IsFaulted==true) throw samplePowers.Exception!;
+            if (samplePowers is {IsCompleted:false}) return;
             if (!submitted && now - turnAt >= (ulong)budget && !CombatManager.Instance.IsPlayerReadyToEndTurn(me))
             {
                 submitted = true;

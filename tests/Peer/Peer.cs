@@ -688,6 +688,7 @@ internal static partial class Smoke
             {
                 CheckOwnership();
                 foreach (var slot in MySlots) Crew.Rename(slot,$"夜航{slot}号");
+                Crew.ChangeTeam(s=>s with {Respond=true});
                 TeamChat.Send($"peer-test-{Role}");
                 said = true;
                 if (requested > 0)

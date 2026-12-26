@@ -8,10 +8,11 @@ internal static class TeamChat
     public static INetGameService? Net => TeamWire.Net;
     public static bool Available => Net is { IsConnected:true };
 
-    public static string Name(ulong id)
+    public static string Name(ulong id) => Net?.NetId==id ? "我" : PlayerName(id);
+
+    public static string PlayerName(ulong id)
     {
         if (Net is not {} net) return "玩家";
-        if (net.NetId==id) return "我";
         string name=PlatformUtil.GetPlayerNameRaw(net.Platform,id);
         return string.IsNullOrWhiteSpace(name) ? "玩家" : SpireCrewMod.Clip(name.ReplaceLineEndings(" "),48);
     }

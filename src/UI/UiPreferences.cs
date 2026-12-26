@@ -7,6 +7,7 @@ namespace SpireCrew;
 internal sealed class UiPreferences
 {
     public bool Chat { get; set; } = true;
+    public bool ShowPowers { get; set; } = true;
     public bool Danmaku { get; set; }
     public bool Bubbles { get; set; }
     public bool ShareChat { get; set; } = true;

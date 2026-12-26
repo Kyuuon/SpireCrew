@@ -10,7 +10,12 @@ internal static partial class CrewPanel
     private static HBoxContainer roster=null!, character=null!, channels=null!, options=null!;
     private static OptionButton model=null!, strength=null!, tier=null!, hero=null!;
     private static OptionButton startDelay=null!, playDelay=null!, grant=null!;
-    private static Button hearTeam=null!, viewHands=null!;
+    private static Button hearTeam=null!, viewHands=null!, highlights=null!, respond=null!, batch=null!, retry=null!;
+    private static OptionButton preset=null!, mapView=null!;
+    private static bool bulk;
+    private static string[] efforts=[], tiers=[];
+    private static IEnumerable<SeatSettings> Selection => bulk
+        ? Enumerable.Range(1,LocalPlayers.Count).Where(LocalPlayers.Owns).Select(Crew.Config) : [Crew.Config(selected)];
     private static ulong[] teammates=[];
     private static readonly int[] StartTimes=[0,1500,3000,5000,8000], PlayTimes=[0,300,600,1000,1500];
     private static LineEdit count=null!, style=null!, nickname=null!;
@@ -30,12 +35,13 @@ internal static partial class CrewPanel
     }
     private static void ShowPage(int index)
     {
+        if (index!=4) bulk=false;
         selectedTab = index >= 4 ? 0 : index;
         for (int i=0; i<pages.Count; i++) pages[i].Visible=i==index;
         foreach (var button in tabs) button.QueueRedraw();
         pageBack.Visible=index>=4;
-        header.Text=index==4 ? $"队友  @{selected}" : PageTitles[index];
-        header.AddThemeColorOverride("font_color",index==4 ? CrewColors.Name(selected) : Ink);
+        header.Text=index==4 ? bulk ? "批量调整" : $"{Crew.Name(selected)}  @{selected}" : PageTitles[index];
+        header.AddThemeColorOverride("font_color",index==4 && !bulk ? CrewColors.Name(selected) : Ink);
         scroll.ScrollVertical=0;
         note.Visible=false;
         if (panel.Visible)
@@ -46,7 +52,7 @@ internal static partial class CrewPanel
     }
     private static void BuildSettings()
     {
-        panel=Add(root,new PanelContainer { Name="Settings", Visible=false, CustomMinimumSize=new(455,0) });
+        panel=Add(root,new PanelContainer { Name="Settings", Visible=false, CustomMinimumSize=new(510,0) });
         panel.AddThemeStyleboxOverride("panel",new StyleBoxEmpty());
         var layout=Row(panel,13);
         layout.MouseFilter=Control.MouseFilterEnum.Ignore;
@@ -98,7 +104,7 @@ internal static partial class CrewPanel
     private static void FitSheet()
     {
         var page=pages.First(p=>p.Visible);
-        int height=(int)Math.Min(406,Math.Ceiling(page.GetCombinedMinimumSize().Y)+2);
+        int height=(int)Math.Min(490,Math.Ceiling(page.GetCombinedMinimumSize().Y)+2);
         if(scroll.CustomMinimumSize.Y==height && panel.Size==panel.GetCombinedMinimumSize()) return;
         scroll.CustomMinimumSize=new(0,height);
         panel.ResetSize();
@@ -106,7 +112,15 @@ internal static partial class CrewPanel
 
     private static void BuildTeam(VBoxContainer list,VBoxContainer detail)
     {
-        roster=Row(list,7);
+        var tools=Row(list,7);
+        roster=Row(tools,7);
+        roster.SizeFlagsHorizontal=Control.SizeFlags.ExpandFill;
+        batch=Btn(tools,"批量调整",()=>{
+            selected=Enumerable.Range(1,LocalPlayers.Count).First(LocalPlayers.Owns);
+            bulk=true;
+            Changed(); ShowPage(4); Update();
+        });
+        batch.TooltipText="只修改你点选的项目，对自己创建的所有队友生效";
         Text(roster,"我的队友",Ink,18,true);
         RoundAction(roster,"减少","-",()=>Roster(LocalPlayers.MyCount-1));
         count=Edit(roster,"0",3);
@@ -121,6 +135,13 @@ internal static partial class CrewPanel
         resume=Btn(list,"本局接入我的 Agent",Crew.AllowResume);
         team=Add(list,new VBoxContainer());
         team.AddThemeConstantOverride("separation",1);
+        var actions=Row(detail,6);
+        info=Text(actions,"",Slate,17,true);
+        info.MouseFilter=Control.MouseFilterEnum.Pass;
+        retry=Btn(actions,"重试",()=>Crew.Retry(selected));
+        retry.TooltipText="取消尚未完成的决定，按当前局面重新请求";
+        take=Btn(actions,"接管",()=>Transfer(selected));
+        wait=Btn(actions,"暂停",()=>SeatControl.Pause(selected,!SeatControl.IsPaused(selected)));
         config=Add(detail,new VBoxContainer());
         config.AddThemeConstantOverride("separation",8);
         var identity=Row(config);
@@ -142,11 +163,18 @@ internal static partial class CrewPanel
         hero=Pick(character,i=>{Crew.Notice=LocalPlayers.SetCharacter(selected,LocalPlayers.Characters[i]);dirty=true;});
         var row=Row(config);
         Text(row,"模型",Slate);
-        model=Pick(row,i=>Change(Crew.WithModel(Crew.Config(selected),Crew.Models[i])));
+        model=Pick(row,i=>Change(s=>{
+            var choice=Crew.Models[i];
+            var defaults=Crew.WithModel(s,choice);
+            return defaults with {
+                Effort=choice.Efforts.Contains(s.Effort) ? s.Effort : defaults.Effort,
+                Tier=choice.Tiers.Contains(s.Tier) ? s.Tier : defaults.Tier
+            };
+        }));
         Flat(row,"刷新",AgentLink.Refresh);
         options=Row(config);
-        strength=ModelOption("推理",i=>Change(Crew.Config(selected) with {Effort=Current!.Efforts[i]}));
-        tier=ModelOption("速度",i=>Change(Crew.Config(selected) with {Tier=Current!.Tiers[i]}));
+        strength=ModelOption("推理",i=>Change(s=>s with {Effort=efforts[i]}));
+        tier=ModelOption("速度",i=>Change(s=>s with {Tier=tiers[i]}));
         tier.TooltipText="Fast 会更快消耗额度";
         row=Row(config);
         style=Edit(row,"个人策略",180);
@@ -158,8 +186,8 @@ internal static partial class CrewPanel
         void FollowButton(Follow flag,string label,string hint)
         {
             var b=Btn(votes,label,()=> {
-                var s=Crew.Config(selected);
-                Change(s with { Follow=s.Follow ^ flag });
+                bool on=!Selection.All(s=>s.Follow.HasFlag(flag));
+                Change(s=>s with { Follow=on ? s.Follow|flag : s.Follow&~flag });
             });
             b.ToggleMode=true;
             b.SizeFlagsHorizontal=Control.SizeFlags.ExpandFill;
@@ -171,25 +199,34 @@ internal static partial class CrewPanel
         FollowButton(Follow.Relic,"遗物","等真人先挑宝箱，按席位分剩余遗物");
         row=Row(config);
         Text(row,"回合等待",Slate,17);
-        startDelay=Pick(row,i=>Change(Crew.Config(selected) with {StartDelayMs=StartTimes[i]}));
+        startDelay=Pick(row,i=>Change(s=>s with {StartDelayMs=StartTimes[i]}));
         Text(row,"出牌间隔",Slate,17);
-        playDelay=Pick(row,i=>Change(Crew.Config(selected) with {PlayDelayMs=PlayTimes[i]}));
+        playDelay=Pick(row,i=>Change(s=>s with {PlayDelayMs=PlayTimes[i]}));
         row=Row(config);
-        hearTeam=Btn(row,"读取队伍聊天",()=>Change(Crew.Config(selected) with {HearTeam=hearTeam.ButtonPressed}));
-        viewHands=Btn(row,"查看队友手牌",()=>Change(Crew.Config(selected) with {ViewHands=viewHands.ButtonPressed}));
-        hearTeam.TooltipText="将其他真人分享的队伍消息发送给此席位的模型。@编号 或 @名字 可直接对话";
-        viewHands.TooltipText="决策时向此席位的模型提供队友的手牌";
-        hearTeam.ToggleMode=viewHands.ToggleMode=true;
-        hearTeam.SizeFlagsHorizontal=viewHands.SizeFlagsHorizontal=Control.SizeFlags.ExpandFill;
+        Text(row,"用量",Slate,17);
+        preset=Pick(row,i=>{if (i<3) Change(s=>s.Preset(i));});
+        preset.TooltipText="节省只看近路，标准增加路线摘要，沉浸开启全图、队友手牌、主动回应和精彩点评。消息权限独立";
+        Text(row,"地图",Slate,17);
+        mapView=Pick(row,i=>Change(s=>s with {Map=(MapView)i}));
+        mapView.TooltipText="近路看下一步，路线摘要列出各条路到商店、营火、精英、宝箱的最短步数";
+        row=Row(config,5);
+        Button Feature(string title,string hint,Func<SeatSettings,bool,SeatSettings> set)
+        {
+            Button b=null!;
+            b=Btn(row,title,()=>Change(s=>set(s,b.ButtonPressed)));
+            b.ToggleMode=true;
+            b.TooltipText=hint;
+            b.SizeFlagsHorizontal=Control.SizeFlags.ExpandFill;
+            return b;
+        }
+        viewHands=Feature("队友手牌","提供手牌、费用与可用状态",(s,v)=>s with {ViewHands=v});
+        highlights=Feature("精彩点评","随战斗决策提供近期队友的高伤害操作，不单独请求",(s,v)=>s with {Highlights=v});
+        respond=Feature("主动回应","允许主动发言，创建者普通发言也会立即请求回答。关闭时留到下一次决策阅读，点名仍直接对话",(s,v)=>s with {Respond=v});
+        hearTeam=Feature("队伍消息","允许读取其他真人分享的队伍消息和点名",(s,v)=>s with {HearTeam=v});
         row=Row(config);
         Text(row,"允许接管",Slate);
         grant=Pick(row,i=>{ SeatControl.Grant(selected,i==0 ? 0 : teammates[i-1]); Changed(); });
         grant.TooltipText="本局中允许这名真人暂停、接管或交还此席位。选回仅自己可收回权限";
-        row=Row(detail);
-        info=Text(row,"",Slate,16,true);
-        info.MouseFilter=Control.MouseFilterEnum.Pass;
-        take=Btn(row,"接管",()=>Transfer(selected));
-        wait=Btn(row,"暂停",()=>SeatControl.Pause(selected,!SeatControl.IsPaused(selected)));
     }
     internal static bool Transfer(int slot)
     {
@@ -237,6 +274,7 @@ internal static partial class CrewPanel
         var ribbon=Check(channels,"弹幕",Prefs.Danmaku,v=>Prefs.Danmaku=v);
         Check(channels,"气泡",Prefs.Bubbles,v=>Prefs.Bubbles=v);
         Check(channels,"播报",Prefs.Speak,v=>{Prefs.Speak=v;if (!v) Voice.Stop();});
+        Check(col,"在队伍血条旁显示状态",Prefs.ShowPowers,v=>Prefs.ShowPowers=v);
         Check(col,"允许 Agent 读取我发的队伍消息",Prefs.ShareChat,v=>{Prefs.ShareChat=v;input.PlaceholderText=ChatHint;})
             .TooltipText="关闭后，消息仅显示给真人，仍可用 /wait 和 /go 操作有权限的席位";
         var row=Row(col);
@@ -266,9 +304,10 @@ internal static partial class CrewPanel
         if (s.Style!=style.Text.Trim()) Crew.Save(editingSlot,s with {Style=style.Text.Trim()});
         editingSlot=0;
     }
-    private static void Change(SeatSettings settings)
+    private static void Change(Func<SeatSettings,SeatSettings> change)
     {
-        Crew.Save(selected,settings);
+        if (bulk) Crew.ChangeTeam(change);
+        else Crew.Save(selected,change(Crew.Config(selected)));
         dirty=true;
     }
     private static void SetCount()
@@ -290,13 +329,17 @@ internal static partial class CrewPanel
         if (!count.HasFocus()) count.Text=LocalPlayers.MyCount.ToString();
         count.TooltipText=$"0–{LocalPlayers.Capacity}，超过 4 人为实验功能";
         roster.Visible=editable;
+        batch.Visible=LocalPlayers.MyCount>1;
+        roster.GetParent<Control>().Visible=editable || batch.Visible;
         empty.Visible=!editable && n==0;
         team.Visible=n>0;
         bool allowed=SeatControl.CanControl(selected);
-        if(!allowed && pages[4].Visible) ShowPage(0);
-        take.Visible=allowed && LocalPlayers.CurrentLobby==null && (SeatControl.Driver(selected)==0 || Manual.Slot==selected);
+        if((!allowed || bulk && (!owner || !batch.Visible)) && pages[4].Visible) ShowPage(0);
+        take.Visible=!bulk && allowed && LocalPlayers.CurrentLobby==null && (SeatControl.Driver(selected)==0 || Manual.Slot==selected);
         wait.Visible=take.Visible && Manual.Slot!=selected;
+        retry.Visible=owner && wait.Visible;
         config.Visible=owner && n>0;
+        nickname.GetParent<Control>().Visible=style.GetParent<Control>().Visible=!bulk;
         var characters=LocalPlayers.Characters;
         character.Visible=editable && characters.Length>1;
         while (seats.Count>n)
@@ -319,10 +362,11 @@ internal static partial class CrewPanel
             var name=Text(row,"",CrewColors.Name(slot));
             name.ClipText=true;
             name.TextOverrunBehavior=TextServer.OverrunBehavior.TrimEllipsis;
-            name.CustomMinimumSize=new(164,0);
+            name.CustomMinimumSize=new(150,0);
             Text(row,LocalPlayers.CharacterLabel(LocalPlayers.Character(slot)),Slate,17,true);
             Text(row,"",Slate,17);
             Text(row,"  › ",Ink,19);
+            Flat(row,"重试",()=>Crew.Retry(slot)).Visible=false;
             seats.Add(b);
         }
         for (int i=0;i<seats.Count;i++)
@@ -333,24 +377,46 @@ internal static partial class CrewPanel
         }
         if (!owner || n==0) return;
         var s=Crew.Config(selected);
-        if (pages[4].Visible) header.Text=$"队友  @{selected}";
+        if (pages[4].Visible) header.Text=bulk ? $"批量调整 · 我的 {LocalPlayers.MyCount} 位队友" : $"{Crew.Name(selected)}  @{selected}";
         nickname.PlaceholderText="随机取名";
         if (!nickname.HasFocus()) nickname.Text=Crew.Name(selected);
-        foreach (var (flag,b) in follow) b.SetPressedNoSignal(s.Follow.HasFlag(flag));
-        hearTeam.SetPressedNoSignal(s.HearTeam);
-        viewHands.SetPressedNoSignal(s.ViewHands);
+        var group=Selection.ToArray();
+        void ToggleValue(Button b,Func<SeatSettings,bool> read)
+        {
+            bool all=group.All(read);
+            b.SetPressedNoSignal(all);
+            b.Text=(!all && group.Any(read) ? "·" : "")+b.Text.TrimStart('·');
+        }
+        void Select(OptionButton b,IEnumerable<string> labels,Func<SeatSettings,int> read)
+        {
+            int first=read(s);
+            bool mixed=group.Any(c=>read(c)!=first);
+            LoadOptions(b,labels,mixed ? -1 : first);
+            if (mixed) b.Text="各不相同";
+        }
+        foreach (var (flag,b) in follow) ToggleValue(b,c=>c.Follow.HasFlag(flag));
+        ToggleValue(hearTeam,c=>c.HearTeam);
+        ToggleValue(viewHands,c=>c.ViewHands);
+        ToggleValue(highlights,c=>c.Highlights);
+        ToggleValue(respond,c=>c.Respond);
+        Select(preset,["节省","标准","沉浸","自定义"],c=>c.Profile);
+        preset.SetItemDisabled(3,true);
+        Select(mapView,["近路","路线摘要","本幕全图"],c=>(int)c.Map);
         static string Seconds(int ms) => $"{ms/1000.0:0.##} 秒";
-        LoadOptions(startDelay,StartTimes.Select(Seconds),Array.IndexOf(StartTimes,s.StartDelayMs));
-        LoadOptions(playDelay,PlayTimes.Select(Seconds),Array.IndexOf(PlayTimes,s.PlayDelayMs));
+        Select(startDelay,StartTimes.Select(Seconds),c=>Array.IndexOf(StartTimes,c.StartDelayMs));
+        Select(playDelay,PlayTimes.Select(Seconds),c=>Array.IndexOf(PlayTimes,c.PlayDelayMs));
         teammates=SeatControl.Teammates;
-        grant.GetParent<Control>().Visible=teammates.Length>0;
+        grant.GetParent<Control>().Visible=!bulk && teammates.Length>0;
         LoadOptions(grant,teammates.Select((id,i)=>$"{i+1} · {TeamChat.Name(id)}").Prepend("仅自己"),
             Array.IndexOf(teammates,SeatControl.Granted(selected))+1);
         if (character.Visible) LoadOptions(hero,characters.Select(LocalPlayers.CharacterLabel),Array.IndexOf(characters,LocalPlayers.Character(selected)));
-        LoadOptions(model,Crew.Models.Select(m=>m.Label),Array.FindIndex(Crew.Models,m=>m.Id==s.Model));
+        Select(model,Crew.Models.Select(m=>m.Label),c=>Array.FindIndex(Crew.Models,m=>m.Id==c.Model));
         var m=Current;
-        LoadOptions(strength,m?.Efforts.Select(e=>e switch { "none"=>"关闭", "minimal"=>"最低", "low"=>"低", "medium"=>"中", "high"=>"高", "xhigh"=>"极高", _=>e }) ?? [],Array.IndexOf(m?.Efforts ?? [],s.Effort));
-        LoadOptions(tier,m?.Tiers.Select(t=>m.TierLabels.GetValueOrDefault(t,t=="default" ? "标准" : t)) ?? [],Array.IndexOf(m?.Tiers ?? [],s.Tier));
+        var models=group.Select(c=>Crew.Models.FirstOrDefault(candidate=>candidate.Id==c.Model)).Distinct().ToArray();
+        efforts=m?.Efforts.Where(e=>models.All(a=>a?.Efforts.Contains(e)==true)).ToArray() ?? [];
+        tiers=m?.Tiers.Where(t=>models.All(a=>a?.Tiers.Contains(t)==true)).ToArray() ?? [];
+        Select(strength,efforts.Select(e=>e switch { "none"=>"关闭", "minimal"=>"最低", "low"=>"低", "medium"=>"中", "high"=>"高", "xhigh"=>"极高", _=>e }),c=>Array.IndexOf(efforts,c.Effort));
+        Select(tier,tiers.Select(t=>m!.TierLabels.GetValueOrDefault(t,t=="default" ? "标准" : t)),c=>Array.IndexOf(tiers,c.Tier));
         // Keep a single choice reachable when it can repair a stale saved value.
         static bool Selectable(OptionButton b) => b.ItemCount>1 || (b.ItemCount==1 && b.Selected<0);
         strength.GetParent<Control>().Visible=Selectable(strength);
@@ -377,7 +443,10 @@ internal static partial class CrewPanel
                 row.GetChild<Label>(1).Text=Manual.Slot==i ? "手动操作" : SeatControl.Driver(i)!=0 ? "队友接管" :
                     SeatControl.IsPaused(i) ? "已暂停" : member.Error!="" ? "重试中" :
                     (LocalPlayers.Owns(i) && n!=LocalPlayers.MyCount ? "我的 · " : "")+LocalPlayers.CharacterLabel(LocalPlayers.Character(i));
-                row.GetChild<Label>(2).Text=Crew.TokenText(i);
+                var quick=row.GetChild<Button>(4);
+                quick.Visible=Crew.CanRetry(i) && (member.Error!="" || member.Status=="服务端重试中");
+                row.GetChild<Label>(2).Text=quick.Visible || member.Tokens==0 ? "" : Crew.TokenText(i);
+                row.GetChild<Label>(1).TextOverrunBehavior=TextServer.OverrunBehavior.TrimEllipsis;
                 b.TooltipText=$"{Crew.Name(i)}  @{i}  ·  {Crew.Snapshot(i)}";
             }
         resume.Visible=Crew.NeedsApproval && Crew.Models.Length>0;
@@ -385,12 +454,16 @@ internal static partial class CrewPanel
         take.Text=Manual.Slot==selected ? "交还" : "接管";
         take.TooltipText=$"{CrewKeys.SwitchKey} 切换操作";
         wait.Text=SeatControl.IsPaused(selected) ? "继续" : "暂停";
-        info.GetParent<Control>().Visible=!owner || take.Visible || a.Tokens>0 || a.Unknown>0 || a.Paused;
+        retry.Disabled=!Crew.CanRetry(selected);
+        info.GetParent<Control>().Visible=!bulk && (!owner || take.Visible || a.Tokens>0 || a.Unknown>0 || a.Paused);
         info.Text=info.TooltipText=SeatControl.Driver(selected) is >0 and var driver ? $"{TeamChat.Name(driver)} 正在接管" :
             owner ? Crew.Snapshot(selected) : "已获接管权限";
         if (owner) info.TooltipText+=$"\n输入 {a.Input:N0}   输出 {a.Output:N0}\n缓存 {a.Cached:N0}   推理 {a.Reasoning:N0}   未报 {a.Unknown}";
+        info.TextOverrunBehavior=TextServer.OverrunBehavior.TrimEllipsis;
+        if (owner && SeatControl.Driver(selected)==0) info.Text=Crew.Activity(selected);
+        note.TextOverrunBehavior=TextServer.OverrunBehavior.TrimEllipsis;
         note.Text=note.TooltipText=pages[0].Visible ? rosterWarning!="" ? rosterWarning : LocalPlayers.HasLocal && Crew.Models.Length==0 ? AgentLink.Connecting ? "正在连接…" : Crew.Notice : "" :
-            pages[4].Visible ? a.Error!="" ? a.Error : owner && Crew.Models.Length==0 ? Crew.Notice : "" : "";
+            pages[4].Visible && !bulk ? a.Error!="" ? a.Error : owner && Crew.Models.Length==0 ? Crew.Notice : "" : "";
         note.Visible=note.Text.Length>0;
         FitSheet();
     }

@@ -189,7 +189,7 @@ internal static partial class ChoiceBots
             Crew.Fail(slot, $"选项 #{current.Id} 的模型回复无效");
             return;
         }
-        Crew.Get(slot).Ready();
+        Crew.Accept(slot);
         Submit(player, current, options, chosen);
     }
 

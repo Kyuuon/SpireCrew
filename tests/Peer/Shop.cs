@@ -42,7 +42,6 @@ internal static partial class Smoke
         switch (request.Kind)
         {
             case "chat":
-                if (request.Speaker == null && request.Message == $"passive-{Role}") return """{"say":null}""";
                 if (slot != MySlots.First() || request.Speaker == null || request.Message != $"cross-{Peer}" ||
                     request.Team?.Any(x => x.Contains($"passive-{Peer}")) != true ||
                     request.Team.Any(x => x.Contains("private-")) || !ChatCalls.Add(slot))
@@ -91,6 +90,7 @@ internal static partial class Smoke
                     throw new Exception($"Human {p.NetId} changed, gold {orig.Gold}->{p.Gold}, cards {orig.Deck.Length}->{p.Deck.Cards.Count}");
         }
         foreach (var bot in bots) bot.Gold = 1000;
+        Crew.ChangeTeam(s=>s with {Respond=false,HearTeam=true});
         await Wire.Barrier("roster ready");
         foreach (bool send in new[]{isHost, !isHost})
         {
@@ -100,6 +100,8 @@ internal static partial class Smoke
                 TeamChat.Send($"private-{Role} /go");
                 CrewPanel.Prefs.ShareChat=true;
                 TeamChat.Send($"passive-{Role}");
+                if (MySlots.Any(slot=>!Crew.Get(slot).Team.Any(line=>line.Contains($"passive-{Role}"))))
+                    throw new Exception("Ordinary chat should accompany the next observation");
                 TeamChat.Send($"@{ForeignSeat} cross-{Role}");
                 await Until(() => CrewPanel.Transcript.Contains($"heard-{Peer}"), "Cross-player chat");
             }
