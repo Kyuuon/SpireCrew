@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using HarmonyLib;
 using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Actions;
+using MegaCrit.Sts2.Core.Entities.CardRewardAlternatives;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Entities.Potions;
@@ -390,7 +391,7 @@ internal static class RoomBots
     // Bind an index to the object offered in that observation, not the next
     // object occupying the same slot. Only Press enters the native game.
     private sealed record Button(string Label,Action Press,Func<bool>? Valid=null,Func<bool>? Confirmed=null,
-        bool EndsBatch=false,bool Ping=false);
+        bool EndsBatch=false,bool Ping=false,object? ExclusiveGroup=null);
     private sealed record Menu(string Caption,IEnumerable<Button> Buttons,string? Routes=null);
     private sealed class Screen(string kind,int page=0)
     {
@@ -529,6 +530,12 @@ internal static class RoomBots
                     Crew.Fail(Slot,"离开当前页面后不能再操作原菜单");
                     return;
                 }
+                if (steps.Where(s=>s.ExclusiveGroup!=null)
+                    .GroupBy(s=>s.ExclusiveGroup!,ReferenceEqualityComparer.Instance).Any(g=>g.Count()>1))
+                {
+                    Crew.Fail(Slot,"同一组奖励在单次计划中只能选择一项");
+                    return;
+                }
                 input.Plan=new(new(steps),answer);
                 answer.Accept(Slot);
             }
@@ -622,6 +629,44 @@ internal static class RoomBots
             }
         }
 
+        private MapPoint[] AvailableRoutes()
+        {
+            var run=player.RunState;
+            var map=run.Map;
+            if (run.CurrentMapPoint is not {} from) return [map.StartingMapPoint];
+            if (from==map.BossMapPoint && map.SecondBossMapPoint!=null) return [map.SecondBossMapPoint];
+            if (from.coord.row==map.GetRowCount()-1) return [map.BossMapPoint];
+            return MapTravel.GetTravelablePointsFrom(run,from).OrderBy(p=>p.coord.col).ToArray();
+        }
+
+        private (List<Button> Buttons,string Graph) BuildRouteButtons(int firstIndex,Action? beforeVote=null)
+        {
+            var sync=Game.MapSelectionSynchronizer;
+            var run=player.RunState;
+            var location=run.MapLocation;
+            int generation=sync.MapGenerationCount;
+            bool voted=ConfirmedDestination(player)!=null;
+            void Vote(MapPoint? p)
+            {
+                if (p!=null) beforeVote?.Invoke();
+                Enqueue(new VoteForMapCoordAction(player,location,p==null ? null :
+                    new MapVote { coord=p.coord,mapGenerationCount=generation }));
+            }
+            var points=AvailableRoutes();
+            bool Live()=>!MapClosed(sync) && run.MapLocation==location && sync.MapGenerationCount==generation;
+            var buttons=points.Select((p,idx)=>new Button($"投票 {p.coord.col+1}列 {p.PointType}（同位置标点编号 {firstIndex+points.Length+idx}）",
+                ()=>Vote(p),()=>Live() && AvailableRoutes().Contains(p),()=>ConfirmedDestination(player)==p)).ToList();
+            var markers=points.Concat(run.Map.GetAllMapPoints()).Distinct().ToArray();
+            var graph=Graph(markers,firstIndex+buttons.Count);
+            foreach (var p in markers)
+                buttons.Add(new($"标点 {p.coord.row}行{p.coord.col+1}列",()=>{
+                    LocalPlayers.SendAs(player.NetId,new MapPingMessage { coord=p.coord });
+                    pingAt=Godot.Time.GetTicksMsec()+200;
+                },Live,Ping:true));
+            if (voted) buttons.Add(new("撤票",()=>Vote(null),Live,()=>ConfirmedDestination(player)==null));
+            return (buttons,graph);
+        }
+
         private void Route()
         {
             var sync=Game.MapSelectionSynchronizer;
@@ -635,14 +680,6 @@ internal static class RoomBots
             if (!voted && visit.Screen==null && visit.Terminal==null && !visit.LeftShop &&
                 NMapScreen.Instance is not { IsOpen:true,IsTravelEnabled:true,IsTraveling:false } &&
                 !run.Players.Any(p=>!LocalPlayers.IsSeat(p.NetId) && ConfirmedDestination(p)!=null)) return;
-            var map=run.Map;
-            MapPoint[] Routes()
-            {
-                if (run.CurrentMapPoint is not {} from) return [map.StartingMapPoint];
-                if (from==map.BossMapPoint && map.SecondBossMapPoint!=null) return [map.SecondBossMapPoint];
-                if (from.coord.row==map.GetRowCount()-1) return [map.BossMapPoint];
-                return MapTravel.GetTravelablePointsFrom(run,from).OrderBy(p=>p.coord.col).ToArray();
-            }
             var location=run.MapLocation;
             int generation=sync.MapGenerationCount;
             void Vote(MapPoint? p) => Enqueue(new VoteForMapCoordAction(player,location,p==null ? null :
@@ -650,25 +687,15 @@ internal static class RoomBots
             if (Follows(Follow.Route))
             {
                 if (voted) return;
-                var paths=Routes();
+                var paths=AvailableRoutes();
                 int index=paths.Length==1 ? 0 : HumanPick(p=>Array.IndexOf(paths,ConfirmedDestination(p)));
                 if (index>=0) Vote(paths[index]);
                 return;
             }
             Play(Open("map",generation),()=>
             {
-                var points=Routes();
                 bool Live()=>!MapClosed(sync) && run.MapLocation==location && sync.MapGenerationCount==generation;
-                var buttons=points.Select(p=>new Button($"投票 {p.coord.col+1}列 {p.PointType}（同位置标点编号 {points.Length+Array.IndexOf(points,p)}）",()=>Vote(p),
-                    ()=>Live() && Routes().Contains(p),()=>ConfirmedDestination(player)==p)).ToList();
-                var markers=points.Concat(map.GetAllMapPoints()).Distinct().ToArray();
-                var graph=Graph(markers,buttons.Count);
-                foreach (var p in markers)
-                    buttons.Add(new($"标点 {p.coord.row}行{p.coord.col+1}列",()=>{
-                        LocalPlayers.SendAs(player.NetId,new MapPingMessage { coord=p.coord });
-                        pingAt=Godot.Time.GetTicksMsec()+200;
-                    },Live,Ping:true));
-                if (voted) buttons.Add(new("撤票",()=>Vote(null),Live,()=>ConfirmedDestination(player)==null));
+                var (buttons,graph)=BuildRouteButtons(0);
                 if (visit.LeftShop && visit.Room is MerchantRoom)
                     buttons.Add(new("回商店（自动撤票）",()=>{ if (ConfirmedDestination(player)!=null) Vote(null); },Live,
                         ()=>{
@@ -843,31 +870,90 @@ internal static class RoomBots
             });
         }
 
+        private bool CanInlineMap(Offer offer) =>
+            Rewards.Count==1 && ReferenceEquals(offer.Set,visit.Terminal) &&
+            visit.Room is CombatRoom room && !CombatManager.Instance.IsInProgress && !CanProceed(room) &&
+            !(room.ShouldResumeParentEventAfterCombat!=false && Game.DebugOnlyGetState() is {CurrentRoomCount:>1}) &&
+            !MapClosed(Game.MapSelectionSynchronizer) && (Crew.Config(Slot).Follow & Follow.Route)==0;
+
         private bool TakeRewards()
         {
             while (Rewards.TryPeek(out var offer))
             {
                 if (offer.Taking is {IsCompleted:false}) return true;
                 Confirm(offer.Screen);
-                if (offer.Done.IsCompleted)
+                bool mapClosed=MapClosed(Game.MapSelectionSynchronizer);
+                if (offer.Done.IsCompleted && (mapClosed || offer.Screen.Plan is not {Steps.Count:>0}))
                 {
+                    if (!mapClosed && ConfirmedDestination(player)!=null)
+                        Crew.TransferReview(Slot,offer.Screen,Open("map",Game.MapSelectionSynchronizer.MapGenerationCount));
                     Close(offer.Screen);
                     Rewards.Pop();
                     continue;
                 }
                 var set=offer.Set;
-                if (set.AllRewardsSuccessfullySelected) return true;
+                if (set.AllRewardsSuccessfullySelected && offer.Screen.Plan is not {Steps.Count:>0}) return true;
                 Play(offer.Screen,()=>{
-                    var buttons=set.Rewards.Where(r=>!r.SuccessfullySelected).Select(r=>new Button(Describe(r),()=>{
-                        offer.Taking=null;
-                        LocalPlayers.SendAs(player.NetId,new RewardSelectedMessage {
-                            location=Location,setId=set.Id,rewardIndex=set.Rewards.IndexOf(r) });
-                    },()=>set.Rewards.Contains(r) && !r.SuccessfullySelected && (r is not PotionReward || player.HasOpenPotionSlots),
-                        ()=>r.SuccessfullySelected)).ToList();
+                    var buttons=new List<Button>();
+                    foreach (var r in set.Rewards.Where(r=>!r.SuccessfullySelected))
+                    {
+                        if (r is CardReward cardReward && ChoiceBots.PeekRewardCards(cardReward) is {Count:>0} cards)
+                        {
+                            foreach (var picked in cards)
+                            {
+                                var card=picked;
+                                buttons.Add(new($"CardReward 选牌 {ChoiceBots.DescribeItem(card)}",()=>{
+                                    offer.Taking=null;
+                                    ChoiceBots.Preselect(player,cardReward,[card]);
+                                    LocalPlayers.SendAs(player.NetId,new RewardSelectedMessage {
+                                        location=Location,setId=set.Id,rewardIndex=set.Rewards.IndexOf(cardReward) });
+                                },()=>set.Rewards.Contains(cardReward) && !cardReward.SuccessfullySelected &&
+                                    ChoiceBots.PeekRewardCards(cardReward).Contains(card,ReferenceEqualityComparer.Instance),
+                                    ()=>cardReward.SuccessfullySelected,ExclusiveGroup:cardReward));
+                            }
+                            foreach (var alt in CardRewardAlternative.Generate(cardReward))
+                            {
+                                if (alt.OptionId=="SKIP" || !cardReward.CanReroll && alt.OptionId=="REROLL") continue;
+                                string optId=alt.OptionId;
+                                bool reroll=optId=="REROLL";
+                                buttons.Add(new($"CardReward {optId} {Format(alt.Title)}",()=>{
+                                    offer.Taking=null;
+                                    ChoiceBots.Preselect(player,cardReward,alternativeId:optId);
+                                    LocalPlayers.SendAs(player.NetId,new RewardSelectedMessage {
+                                        location=Location,setId=set.Id,rewardIndex=set.Rewards.IndexOf(cardReward) });
+                                },()=>set.Rewards.Contains(cardReward) && !cardReward.SuccessfullySelected && (!reroll || cardReward.CanReroll),
+                                    ()=>reroll ? offer.Taking is {IsCompletedSuccessfully:true} :
+                                        cardReward.SuccessfullySelected || offer.Taking is {IsCompletedSuccessfully:true},
+                                    EndsBatch:reroll,ExclusiveGroup:cardReward));
+                            }
+                            continue;
+                        }
+                        var reward=r;
+                        buttons.Add(new(Describe(reward),()=>{
+                            offer.Taking=null;
+                            LocalPlayers.SendAs(player.NetId,new RewardSelectedMessage {
+                                location=Location,setId=set.Id,rewardIndex=set.Rewards.IndexOf(reward) });
+                        },()=>set.Rewards.Contains(reward) && !reward.SuccessfullySelected &&
+                            (reward is not PotionReward || player.HasOpenPotionSlots),()=>reward.SuccessfullySelected));
+                    }
+                    bool inlineMap=CanInlineMap(offer);
                     if (!set.DisallowSkipping)
                         buttons.Add(new("放弃剩余奖励",()=>LocalPlayers.SendAs(player.NetId,new RewardSetSkippedMessage {
-                            location=Location,setId=set.Id }),()=>!set.DisallowSkipping,()=>offer.Done.IsCompletedSuccessfully,true));
-                    return new("奖励",buttons);
+                            location=Location,setId=set.Id }),()=>!set.DisallowSkipping,()=>offer.Done.IsCompletedSuccessfully,
+                            EndsBatch:!inlineMap));
+                    string? graph=null;
+                    string caption="奖励（每组 CardReward 最多选 1 项，不选即跳过）。";
+                    if (inlineMap)
+                    {
+                        var (mapButtons,mapGraph)=BuildRouteButtons(buttons.Count,()=>{
+                            if (!offer.Done.IsCompleted && !set.DisallowSkipping)
+                                LocalPlayers.SendAs(player.NetId,new RewardSetSkippedMessage { location=Location,setId=set.Id });
+                        });
+                        buttons.AddRange(mapButtons);
+                        graph=mapGraph;
+                        caption+="可把领奖、选牌与下一层地图投票/标点排进同一批 action（投票前未领的可跳过奖励将自动放弃）。";
+                    }
+                    return new(caption,buttons,graph);
                 });
                 return true;
             }
@@ -875,7 +961,11 @@ internal static class RoomBots
         }
     }
 
-    internal static string? Routes(Player player) => For(player).Visit.Screen?.Routes;
+    internal static string? Routes(Player player)
+    {
+        var seat=For(player);
+        return (seat.Rewards.TryPeek(out var offer) ? offer.Screen.Routes : null) ?? seat.Visit.Screen?.Routes;
+    }
 
     private static string Graph(MapPoint[] markers,int first)
     {

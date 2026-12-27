@@ -50,7 +50,7 @@ internal sealed class PlayerSeat(ulong id)
 
     internal sealed class Pending(object source,string kind,string[] next)
     {
-        public readonly object Source=source;
+        public object Source { get; set; }=source;
         public readonly string Kind=kind;
         public readonly string[] Next=next;
         public readonly CancellationTokenSource Stop=new();
@@ -112,6 +112,14 @@ internal static partial class Crew
     {
         var a=Get(slot);
         return a.Direct.Count!=0 || ReferenceEquals(a.Review,source);
+    }
+
+    public static void TransferReview(int slot,object from,object to)
+    {
+        if (!Seats.TryGetValue(LocalPlayers.Id(slot),out var a)) return;
+        if (ReferenceEquals(a.Review,from)) a.Review=to;
+        if (ReferenceEquals(a.AgentWakeFor,from)) a.AgentWakeFor=to;
+        if (a.Waiting is {} wait && ReferenceEquals(wait.Input.Source,from)) wait.Input.Source=to;
     }
 
     // Use the same public event for the wake condition and the next observation.

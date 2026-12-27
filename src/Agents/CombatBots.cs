@@ -136,6 +136,7 @@ internal static class CombatBots
         private Option[]? atEnd;
         private long lastPlay;
         private Crew.Batch<(int Index, int Target)>? plan;
+        private Dictionary<int, CardModel[]> picks = [];
         private Option[] snapshot = [];
         private readonly List<string> executed = [];
 
@@ -182,6 +183,7 @@ internal static class CombatBots
                 return false;
             }
             options=snapshot;
+            picks=ParsePicks(answer.Action,snapshot,moves);
             plan=new(moves,answer);
             answer.Accept(Slot);
             Crew.Status(Slot,"计划就绪");
@@ -192,15 +194,23 @@ internal static class CombatBots
         private void Fail(string reason)
         {
             plan=null;
+            picks=[];
+            ChoiceBots.ClearPreselect(player);
             Crew.Fail(Slot, reason);
         }
 
-        public void Cancel() => Crew.CancelDecision(Slot, this);
+        public void Cancel()
+        {
+            ChoiceBots.ClearPreselect(player);
+            Crew.CancelDecision(Slot, this);
+        }
 
         public void Pause()
         {
             plan = null;
+            picks = [];
             atEnd = null;
+            ChoiceBots.ClearPreselect(player);
         }
 
         private string Request()
@@ -301,15 +311,21 @@ internal static class CombatBots
             }
             var selected=options[move.Index];
             var item=selected.Item;
-            if (selected.Resolve(player,move.Target) is not {} action)
+            if (selected.Resolve(player,move.Target,out var actualItem) is not {} action)
             {
+                ChoiceBots.ClearPreselect(player);
                 Crew.Record(Slot,$"未执行 {item.Id.Entry}，牌、药水、资源或目标已变化。剩余操作已撤销。");
                 plan = null;
+                picks = [];
                 return;
             }
+            if (selected.Generator==null && selected.DiscardSlot<0 && actualItem is CardModel playedCard &&
+                picks.TryGetValue(move.Index,out var chosenCards))
+                ChoiceBots.Preselect(player,playedCard,chosenCards);
+            else ChoiceBots.ClearPreselect(player);
             lastPlay = Environment.TickCount64;
-            var name = selected.Label;
-            dispatched = (item, name, move.Target);
+            var name = selected.Generator!=null ? Name(actualItem) : selected.Label;
+            dispatched = (actualItem, name, move.Target);
             Dispatch(action);
             Crew.Status(Slot, $"模型 · {name}");
         }
@@ -401,7 +417,9 @@ internal static class CombatBots
 
     private const string Prompt = "combat actions: plays=[[index,targetCombatId],...] in play order. " +
         "Indexes are unique. Each target belongs to its index's targets (-1 = untargeted/self). " +
-        "end_turn ends after plays. Empty plays + end_turn passes.\n";
+        "Generated options (generated-after #k) may be queued in plays after #k in the same batch. " +
+        "For [hand-choice] cards, picks=[[cardIndex,chosenHandIndex,...],...] optionally preselects the hand card(s) to discard/upgrade/exhaust/copy without an extra round-trip (otherwise use picks=[]). " +
+        "end_turn ends after plays (any mid-play choice pauses before end_turn, and new opportunities still reopen undoEnd). Empty plays + end_turn passes.\n";
 
     internal static Queue<(int Index, int Target)>? Parse(JsonElement answer, Option[] options)
     {
@@ -409,12 +427,40 @@ internal static class CombatBots
         {
             if (answer.ValueKind != JsonValueKind.Object ||
                 answer.EnumerateObject().Count(x => x.NameEquals("plays")) != 1 ||
+                answer.TryGetProperty("picks", out var rawPicks) && rawPicks.ValueKind is not (JsonValueKind.Array or JsonValueKind.Null) ||
                 !answer.TryGetProperty("plays", out var moves) || moves.ValueKind != JsonValueKind.Array || moves.GetArrayLength() > options.Length) return null;
             Queue<(int Index, int Target)> plan = new();
             foreach (var pair in moves.EnumerateArray())
             {
                 if (pair.ValueKind != JsonValueKind.Array || pair.GetArrayLength() != 2 || !pair[0].TryGetInt32(out var index) ||
-                    index < 0 || index >= options.Length || plan.Any(x => x.Index == index || options[index].Item!=null && ReferenceEquals(options[x.Index].Item,options[index].Item)) || !pair[1].TryGetInt32(out var target)) return null;
+                    index < 0 || index >= options.Length ||
+                    plan.Any(x => x.Index == index || options[index].Generator == null && options[index].Item != null && options[x.Index].Generator == null && ReferenceEquals(options[x.Index].Item, options[index].Item)) ||
+                    !pair[1].TryGetInt32(out var target)) return null;
+                if (options[index].Generator is { } gen)
+                {
+                    int genStep = plan.Select((m, pos) => (m, pos))
+                        .Where(x => options[x.m.Index].Generator == null && ReferenceEquals(options[x.m.Index].Item, gen))
+                        .Select(x => x.pos).DefaultIfEmpty(-1).First();
+                    if (genStep < 0) return null;
+                    if (options[index].Item is MegaCrit.Sts2.Core.Models.Cards.SovereignBlade)
+                    {
+                        bool recall = gen is MegaCrit.Sts2.Core.Models.Cards.SummonForth;
+                        bool conflictingBlade = plan.Select((m, pos) => (Opt: options[m.Index], pos))
+                            .Any(x => x.Opt.DiscardSlot < 0 && x.Opt.Item is MegaCrit.Sts2.Core.Models.Cards.SovereignBlade &&
+                                (!recall || x.pos > genStep));
+                        if (conflictingBlade) return null;
+                    }
+                }
+                else if (options[index].DiscardSlot < 0 && options[index].Item is MegaCrit.Sts2.Core.Models.Cards.SovereignBlade)
+                {
+                    // An in-hand SovereignBlade cannot also be consumed after a SummonForth whose virtual recall was already queued.
+                    int lastRecall = plan.Select((m, pos) => (Opt: options[m.Index], pos))
+                        .Where(x => x.Opt.Generator == null && x.Opt.Item is MegaCrit.Sts2.Core.Models.Cards.SummonForth)
+                        .Select(x => x.pos).DefaultIfEmpty(-1).Last();
+                    if (lastRecall >= 0 && plan.Select((m, pos) => (Opt: options[m.Index], pos))
+                        .Any(x => x.pos > lastRecall && x.Opt.Generator != null && x.Opt.Item is MegaCrit.Sts2.Core.Models.Cards.SovereignBlade))
+                        return null;
+                }
                 // A prior move might supply the energy needed by a later card.
                 if (plan.Count == 0 ? !options[index].TryTarget(target, out _) : !options[index].Targets.ContainsKey(target))
                     return null;
@@ -425,20 +471,68 @@ internal static class CombatBots
         catch (Exception ex) when (ex is JsonException or InvalidOperationException) { return null; }
     }
 
+    internal static Dictionary<int, CardModel[]> ParsePicks(JsonElement answer, Option[] options, IEnumerable<(int Index, int Target)> moves)
+    {
+        Dictionary<int, CardModel[]> result = [];
+        if (answer.ValueKind != JsonValueKind.Object || !answer.TryGetProperty("picks", out var raw) ||
+            raw.ValueKind != JsonValueKind.Array) return result;
+        var ordered = moves.Select(m => m.Index).ToList();
+        foreach (var entry in raw.EnumerateArray())
+        {
+            if (entry.ValueKind != JsonValueKind.Array || entry.GetArrayLength() < 1 || !entry[0].TryGetInt32(out int src)) continue;
+            int stepPos = ordered.IndexOf(src);
+            if (stepPos < 0 || src < 0 || src >= options.Length || result.ContainsKey(src) ||
+                options[src].Generator != null || options[src].DiscardSlot >= 0 || options[src].Item is not CardModel) continue;
+            var prior = ordered.Take(stepPos).ToHashSet();
+            var cards = new List<CardModel>(entry.GetArrayLength() - 1);
+            bool ok = true;
+            for (int i = 1; i < entry.GetArrayLength(); i++)
+            {
+                if (!entry[i].TryGetInt32(out int pick) || pick < 0 || pick >= options.Length || pick == src ||
+                    prior.Contains(pick) || options[pick].Generator != null || options[pick].DiscardSlot >= 0 ||
+                    options[pick].Item is not CardModel card || cards.Any(c => ReferenceEquals(c, card)))
+                {
+                    ok = false;
+                    break;
+                }
+                cards.Add(card);
+            }
+            if (ok) result[src] = cards.ToArray();
+        }
+        return result;
+    }
+
     private static bool Usable(PotionModel p) => p.Usage is PotionUsage.AnyTime or PotionUsage.CombatOnly &&
         p.Owner.CanUseOrRemovePotions && !RunManager.Instance.IsPotionUseLocked && !p.IsQueued && p.PassesCustomUsabilityCheck;
 
     internal sealed record Option(AbstractModel Item, Dictionary<int, Creature?> Targets, bool Playable,
-        int Cost = 0, int StarCost = 0, int Energy = 0, int Stars = 0, int DiscardSlot = -1)
+        int Cost = 0, int StarCost = 0, int Energy = 0, int Stars = 0, int DiscardSlot = -1,
+        CardModel? Generator = null, int GeneratorIndex = -1, HashSet<CardModel>? PreExistingHand = null)
     {
-        public string Label => (DiscardSlot>=0 ? "丢弃" : "")+Turn.Name(Item);
+        public string Label => Generator != null ? Turn.Name(Item) : (DiscardSlot>=0 ? "丢弃" : "")+Turn.Name(Item);
         public bool TryTarget(int id, out Creature? target) => Targets.TryGetValue(id, out target) && Playable;
 
         // Recheck only the selected object against the game, after preceding
         // effects have settled. A replacement in the same slot is never equivalent.
-        public GameAction? Resolve(Player player,int id)
+        public GameAction? Resolve(Player player,int id) => Resolve(player,id,out _);
+
+        public GameAction? Resolve(Player player,int id,out AbstractModel actual)
         {
+            actual = Item;
             if (!Targets.TryGetValue(id,out var target)) return null;
+            if (Generator != null)
+            {
+                bool allowRecalledFromInitialHand = Generator is MegaCrit.Sts2.Core.Models.Cards.SummonForth;
+                var created = player.PlayerCombatState?.Hand.Cards.FirstOrDefault(c =>
+                    c.Id == Item.Id &&
+                    (allowRecalledFromInitialHand || PreExistingHand?.Contains(c) != true) &&
+                    CombatBots.Targets(player,c).Any(t=>t.Id==id && t.Target==target) &&
+                    c.CanPlayTargeting(target));
+                if (created == null) return null;
+                if (!allowRecalledFromInitialHand) PreExistingHand?.Add(created);
+                actual = created;
+                return new PlayCardAction(created, target);
+            }
             if (DiscardSlot>=0)
                 return player.CanUseOrRemovePotions && Item is PotionModel {IsQueued:false} p &&
                     p.Owner==player && player.PotionSlots.ElementAtOrDefault(DiscardSlot)==p
@@ -456,7 +550,7 @@ internal static class CombatBots
         // CardModel is mutable, so compare against the actual values at decision time.
         public bool NewOpportunity(Option[] previous)
         {
-            if (!Playable || Targets.Count == 0 || DiscardSlot>=0) return false;
+            if (Generator != null || !Playable || Targets.Count == 0 || DiscardSlot>=0) return false;
             var old = previous.FirstOrDefault(o => ReferenceEquals(o.Item, Item) && o.DiscardSlot==DiscardSlot);
             return old == null || !old.Playable || Targets.Keys.Any(id => !old.Targets.ContainsKey(id)) ||
                 Cost < old.Cost || StarCost < old.StarCost ||
@@ -464,19 +558,94 @@ internal static class CombatBots
         }
     }
 
+    private static bool IsForgeCard(CardModel card) => card is
+        MegaCrit.Sts2.Core.Models.Cards.RefineBlade or
+        MegaCrit.Sts2.Core.Models.Cards.WroughtInWar or
+        MegaCrit.Sts2.Core.Models.Cards.SpoilsOfBattle or
+        MegaCrit.Sts2.Core.Models.Cards.Bulwark or
+        MegaCrit.Sts2.Core.Models.Cards.SeekingEdge or
+        MegaCrit.Sts2.Core.Models.Cards.BigBang or
+        MegaCrit.Sts2.Core.Models.Cards.Conqueror or
+        MegaCrit.Sts2.Core.Models.Cards.BeatIntoShape or
+        MegaCrit.Sts2.Core.Models.Cards.SummonForth or
+        MegaCrit.Sts2.Core.Models.Cards.TheSmith;
+
+    private static (int Count, bool AllEnemies) GeneratedShivs(Player player, CardModel card)
+    {
+        bool aoe = player.Creature.Powers.Any(p => p.Id.Entry == "FAN_OF_KNIVES") || card is MegaCrit.Sts2.Core.Models.Cards.FanOfKnives;
+        int count = card switch
+        {
+            MegaCrit.Sts2.Core.Models.Cards.BladeDance or
+            MegaCrit.Sts2.Core.Models.Cards.CloakAndDagger or
+            MegaCrit.Sts2.Core.Models.Cards.BladeOfInk or
+            MegaCrit.Sts2.Core.Models.Cards.UpMySleeve
+                => card.DynamicVars.Cards.IntValue,
+            MegaCrit.Sts2.Core.Models.Cards.LeadingStrike or
+            MegaCrit.Sts2.Core.Models.Cards.HiddenDaggers or
+            MegaCrit.Sts2.Core.Models.Cards.FanOfKnives
+                => card.DynamicVars["Shivs"].IntValue,
+            _ => 0
+        };
+        return (Math.Clamp(count, 0, 10), aoe);
+    }
+
+    private static bool CanPrepickHand(CardModel card) => card is
+        MegaCrit.Sts2.Core.Models.Cards.Survivor or
+        MegaCrit.Sts2.Core.Models.Cards.HiddenDaggers or
+        MegaCrit.Sts2.Core.Models.Cards.Purity or
+        MegaCrit.Sts2.Core.Models.Cards.Armaments or
+        MegaCrit.Sts2.Core.Models.Cards.DualWield or
+        MegaCrit.Sts2.Core.Models.Cards.Nightmare or
+        MegaCrit.Sts2.Core.Models.Cards.HandTrick or
+        MegaCrit.Sts2.Core.Models.Cards.HeirloomHammer or
+        MegaCrit.Sts2.Core.Models.Cards.SculptingStrike or
+        MegaCrit.Sts2.Core.Models.Cards.Brand or
+        MegaCrit.Sts2.Core.Models.Cards.Begone or
+        MegaCrit.Sts2.Core.Models.Cards.Florescence or
+        MegaCrit.Sts2.Core.Models.Cards.Guards or
+        MegaCrit.Sts2.Core.Models.Cards.Scavenge or
+        MegaCrit.Sts2.Core.Models.Cards.Snap or
+        MegaCrit.Sts2.Core.Models.Cards.ThinkingAhead or
+        MegaCrit.Sts2.Core.Models.Cards.Transfigure ||
+        card is MegaCrit.Sts2.Core.Models.Cards.TrueGrit && card.IsUpgraded;
+
     private static Option[] Capture(Player player)
     {
-        if (player.PlayerCombatState is not { } state || player.Creature.CombatState == null) return [];
+        if (player.PlayerCombatState is not { } state || player.Creature.CombatState is not { } combat) return [];
         List<Option> options = [];
+        List<(CardModel Proto, CardModel Generator, int OptionIndex, int Count, bool AllEnemies, int Cost)> generators = [];
+        var existingHand = new HashSet<CardModel>(state.Hand.Cards, ReferenceEqualityComparer.Instance);
+        var existingBlades = state.AllCards.OfType<MegaCrit.Sts2.Core.Models.Cards.SovereignBlade>().ToList();
+        bool hasActiveBlade = existingBlades.Any(b => !b.IsDupe && b.Pile?.Type != PileType.Exhaust);
+        bool hasSeekingEdge = player.Creature.Powers.Any(p => p.Id.Entry == "SEEKING_EDGE");
+        CardModel? shivProto = null, bladeProto = null;
         foreach (AbstractModel item in state.Hand.Cards.Cast<AbstractModel>().Concat(player.Potions))
         {
             try
             {
                 if (item is PotionModel potion && !Usable(potion)) continue;
                 var targets = Targets(player, item).ToDictionary(t => t.Id, t => t.Target);
+                int idx = options.Count;
                 options.Add(item is CardModel card ? new Option(item, targets, card.CanPlay(),
                     card.EnergyCost.GetAmountToSpend(), card.GetStarCostWithModifiers(), state.Energy, state.Stars)
                     : new Option(item, targets, true));
+                if (item is CardModel genCard)
+                {
+                    var (shivCount, shivAoe) = GeneratedShivs(player, genCard);
+                    if (shivCount > 0)
+                    {
+                        shivProto ??= ModelDb.Card<MegaCrit.Sts2.Core.Models.Cards.Shiv>();
+                        generators.Add((shivProto, genCard, idx, shivCount, shivAoe, 0));
+                    }
+                    if (genCard is MegaCrit.Sts2.Core.Models.Cards.SummonForth || !hasActiveBlade && IsForgeCard(genCard))
+                    {
+                        var knownBlade = existingBlades.FirstOrDefault();
+                        var proto = (CardModel?)knownBlade ?? (bladeProto ??= ModelDb.Card<MegaCrit.Sts2.Core.Models.Cards.SovereignBlade>());
+                        int bladeCost = knownBlade != null ? knownBlade.EnergyCost.GetAmountToSpend() : 2;
+                        bool bladeAoe = hasSeekingEdge || genCard is MegaCrit.Sts2.Core.Models.Cards.SeekingEdge;
+                        generators.Add((proto, genCard, idx, 1, bladeAoe, bladeCost));
+                    }
+                }
             }
             catch (Exception ex) { SpireCrewMod.Warn("读取战斗选项 " + item.Id.Entry, ex); }
         }
@@ -484,6 +653,23 @@ internal static class CombatBots
             for (int i=0;i<Math.Min(player.PotionSlots.Count,16);i++)
                 if (player.PotionSlots[i] is { IsQueued:false } potion && potion.Owner==player)
                     options.Add(new(potion,new(){[-1]=null},true,DiscardSlot:i));
+        if (generators.Count > 0)
+        {
+            try
+            {
+                var enemyTargets = combat.HittableEnemies
+                    .Where(e => e.CombatId.HasValue && Hook.ShouldAllowTargeting(combat, e, out _))
+                    .ToDictionary(e => (int)e.CombatId!.Value, e => (Creature?)e);
+                foreach (var (proto, genCard, genIdx, count, aoe, genCost) in generators)
+                {
+                    var genTargets = aoe ? new Dictionary<int, Creature?> { [-1] = null } : enemyTargets;
+                    if (genTargets.Count == 0) continue;
+                    for (int n = 0; n < count; n++)
+                        options.Add(new(proto, genTargets, false, Cost: genCost, Generator: genCard, GeneratorIndex: genIdx, PreExistingHand: existingHand));
+                }
+            }
+            catch (Exception ex) { SpireCrewMod.Warn("生成衍生战斗选项", ex); }
+        }
         return options.ToArray();
     }
 
@@ -572,6 +758,16 @@ internal static class CombatBots
         {
             var option = options[i];
             var ids = option.Targets.Count == 0 ? "none" : string.Join(',', option.Targets.Keys);
+            if (option.Generator != null)
+            {
+                var genTargetType = ids == "-1" ? TargetType.AllEnemies : TargetType.AnyEnemy;
+                var genCard = (CardModel)option.Item;
+                string note = genCard is MegaCrit.Sts2.Core.Models.Cards.SovereignBlade
+                    ? $"Forged/recalled Sovereign Blade (single blade; requires {option.Cost} energy when played), playable in plays after #{option.GeneratorIndex}."
+                    : $"Generated {genCard.Id.Entry}, playable in plays after #{option.GeneratorIndex}.";
+                b.Append($"\n{i} {genCard.Id.Entry}{(genCard.IsUpgraded ? "+" : "")} (generated-after #{option.GeneratorIndex} {option.Generator.Id.Entry}) cost={option.Cost} currently-unplayable {genTargetType} targets={ids} {note}");
+                continue;
+            }
             if (option.Item is PotionModel p)
             {
                 if (option.DiscardSlot>=0)
@@ -589,6 +785,7 @@ internal static class CombatBots
             if (stars > 0 || c.HasStarCostX) b.Append($" stars={stars}");
             if (!option.Playable) b.Append(" currently-unplayable");
             b.Append($" {c.TargetType} targets={ids} {Text(() => c.GetDescriptionForPile(PileType.Hand))}");
+            if (CanPrepickHand(c)) b.Append(" [hand-choice]");
         }
         return b.ToString();
     }

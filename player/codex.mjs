@@ -75,7 +75,7 @@ const instructions = [
   'You are the same co-op player throughout this run. Play your own seat. Keep agreements across rooms.',
   'Use visible facts and confirmed results. Speak naturally in short Chinese whenever you want. say is sent now. sayAfter is sent only once the entire requested batch succeeds. Otherwise use null. Never claim success before confirmation.',
   'state.votes lists confirmed route votes (1-based col) even before you leave a room. results includes observed teammate actions since your previous view. A map ping marks a point without voting. message is new speech, team is recent context. Decide your own moves. Use only the current numbered options. action is one ordered batch. Include everything you have already decided. Use next to choose what happens after it.',
-  'submit performs the batch and yields until the next required input. skip declines a selection. end_turn presses End Turn after plays. In combat set undoEnd true ONLY to undo a previous end before plays. observe requests fresh state after acting.',
+  'submit performs the batch and yields until the next required input. skip declines a selection. end_turn presses End Turn after plays (any nested card choice during plays is asked automatically before end_turn runs, and new playable opportunities after ending still reopen undoEnd, so use end_turn directly when no manual plays remain after the batch). In combat set undoEnd true ONLY to undo a previous end before plays. observe requests fresh state after acting.',
   'wait holds for new speech, watch also for other players’ actions. Both work with or without actions, only while this input stays open. Closing the input releases the wait. keep preserves an existing plan or vote. pause requires control. Use empty action (combat: undoEnd false, plays []) for keep, pause or waiting without acting. Use only available next values. Unchanged deck, relics and routes can be omitted.',
   'For wait or watch, choose waitMs in milliseconds, from 1 to maxWaitMs, or null for that maximum. Waiting starts after the batch. A matching event wakes you early. At expiry you see fresh state and can act, change plans, or wait again. For other choices use null.',
   'In chat only, use pause true/false for a request to pause/resume, otherwise null.'
@@ -90,8 +90,48 @@ export class CodexPlayer {
   #pending = new Map()
   #seats = new Map()
   #turns = new Map()
+  #window = []
+  #cooldownUntil = 0
+  #lastStats = null
 
   constructor(options, open = launch) { this.#open = () => open(options) }
+
+  get lastStats() { return this.#lastStats }
+
+  #prune(now = Date.now()) {
+    while (this.#window.length && this.#window[0] <= now - 61_000) this.#window.shift()
+    return this.#window.length
+  }
+
+  #retryDelay(error, now = Date.now()) {
+    const detail = [error?.message, error?.additionalDetails].filter(Boolean).join(' ')
+    const match = /(?:in|delay[=:\s]+|after)\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)\b/i.exec(detail)
+    const explicit = match ? Number(match[1]) * (match[2].toLowerCase() === 'ms' ? 1 : 1000) : 0
+    const info = error?.codexErrorInfo
+    const code = info?.httpConnectionFailed?.httpStatusCode ??
+      info?.responseStreamConnectionFailed?.httpStatusCode ??
+      info?.responseStreamDisconnected?.httpStatusCode ??
+      info?.responseTooManyFailedAttempts?.httpStatusCode
+    const rateLimited = info === 'rateLimitExceeded' || code === 429 ||
+      /\b429\b|rate[ _-]?limit|too many requests|retry_limit/i.test(detail)
+    if (explicit > 0) return { delayMs: Math.min(65_000, Math.max(1_000, Math.ceil(explicit))), rateLimited }
+    if (rateLimited && this.#window.length)
+      return { delayMs: Math.min(62_000, Math.max(5_000, this.#window[0] + 61_000 - now)), rateLimited: true }
+    return { delayMs: rateLimited ? 30_000 : 15_000, rateLimited }
+  }
+
+  #waitCooldown(signal, onRetry) {
+    const remain = this.#cooldownUntil - Date.now()
+    if (remain <= 0) return Promise.resolve()
+    signal.throwIfAborted()
+    onRetry?.(remain + 18_000)
+    return new Promise((resolve, reject) => {
+      const done = () => { signal.removeEventListener('abort', abort); resolve() }
+      const abort = () => { clearTimeout(timer); reject(signal.reason) }
+      const timer = setTimeout(done, remain)
+      signal.addEventListener('abort', abort, { once: true })
+    })
+  }
 
   async #connect() {
     if (this.#closed) throw disconnected()
@@ -156,6 +196,16 @@ export class CodexPlayer {
     if (!turn.id) { turn.early.push({ method, params: p }); return }
     if ((p.turnId ?? p.turn?.id) !== turn.id) return
     switch (method) {
+      case 'error':
+        if (p.willRetry) {
+          const now = Date.now()
+          this.#prune(now)
+          const { delayMs, rateLimited } = this.#retryDelay(p.error, now)
+          turn.retries = (turn.retries ?? 0) + 1
+          if (rateLimited) this.#cooldownUntil = Math.max(this.#cooldownUntil, now + delayMs)
+          turn.onRetry?.(delayMs + 18_000)
+        }
+        break
       case 'thread/tokenUsage/updated': turn.snapshot = p.tokenUsage; break
       case 'model/rerouted': turn.model = p.toModel; break
       case 'item/completed': if (isFinal(p.item)) turn.text = p.item.text; break
@@ -204,17 +254,18 @@ export class CodexPlayer {
     seat.id = thread.id
   }
 
-  async #run(seat, { model, effort, tier, prompt, reference, outputSchema }, signal) {
+  async #run(seat, { model, effort, tier, prompt, reference, outputSchema, onRetry }, signal) {
     signal.throwIfAborted()
     await this.#connect()
     signal.throwIfAborted()
     if (!seat.id) await this.#start(seat, model, effort || undefined, tier || 'default')
+    await this.#waitCooldown(signal, onRetry)
     signal.throwIfAborted()
     // Compare only against observations actually delivered to this thread.
     const changes = Object.entries(reference ?? {}).filter(([key,value]) => value && value !== seat.reference[key])
     const input = [...changes.map(([key,value]) => key + '=' + value), prompt].join('\n')
     const threadId = seat.id
-    const turn = { ...Promise.withResolvers(), model, early: [] }
+    const turn = { ...Promise.withResolvers(), model, early: [], retries: 0, onRetry }
     this.#turns.set(threadId, turn)
     let timer
     const interrupt = () => {
@@ -222,6 +273,9 @@ export class CodexPlayer {
       timer = setTimeout(() => turn.resolve(null), 3000)
     }
     try {
+      const sentAt = Date.now()
+      this.#prune(sentAt)
+      this.#window.push(sentAt)
       const ack = await this.#rpc('turn/start', {
         threadId, model, effort: effort || undefined, serviceTierForTurn: tier || 'default',
         environments: [], outputSchema, input: [{ type: 'text', text: input }]
@@ -242,6 +296,7 @@ export class CodexPlayer {
       }
       const used = usage(seat, turn.snapshot)
       const text = turn.text || done.items?.findLast(isFinal)?.text
+      this.#lastStats = { retries: turn.retries, window60s: this.#prune() }
       if (done.status !== 'completed' || !text)
         throw Object.assign(new Error('Codex 未返回完整回答'), { usage: used })
       for (const [key,value] of changes) seat.reference[key] = value

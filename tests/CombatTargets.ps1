@@ -42,7 +42,11 @@ internal static class SeatControl { public static bool Drives(int slot) => true;
 internal static class Pacing { public static bool HumansDone(MegaCrit.Sts2.Core.Runs.RunState? run) => false; }
 internal static class SpireCrewMod { public static void Warn(string source,Exception ex) => throw ex; }
 internal static class Manual { public static bool Controls(ulong id) => false; }
-internal static class ChoiceBots { public static bool Busy(Player player) => false; }
+internal static class ChoiceBots {
+    public static bool Busy(Player player) => false;
+    public static void Preselect(Player player, object source, object[]? targets = null, string? alternativeId = null) {}
+    public static void ClearPreselect(Player player) {}
+}
 internal static class Crew {
     public sealed class Seat { public void Ready() => throw new Exception(); }
     public static Seat Get(int i) => throw new Exception();
@@ -98,8 +102,67 @@ public static class TargetChecks {
             null, "", "[]", "{}", "null", "{\"plays\":null}", "{\"plays\":[]} extra",
             "{\"plays\":[],\"plays\":[]}", "{\"plays\":[[0,2],[0,7]]}",
             "{\"plays\":[[0,-1]]}", "{\"plays\":[[1,2]]}", "{\"plays\":[[2,2]]}",
-            "{\"plays\":[[0,2],[1,7]]}", "{\"plays\":[[0,2.5]]}", "{\"plays\":[0]}"
+            "{\"plays\":[[0,2],[1,7]]}", "{\"plays\":[[0,2.5]]}", "{\"plays\":[0]}",
+            "{\"plays\":[],\"picks\":\"bad\"}"
         }) if (Parse(invalid, [before,self]) != null) throw new Exception("Bad plan accepted: " + invalid);
+
+        var genCard = (MegaCrit.Sts2.Core.Models.CardModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MegaCrit.Sts2.Core.Models.Cards.BladeDance));
+        var handCard = (MegaCrit.Sts2.Core.Models.CardModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MegaCrit.Sts2.Core.Models.Cards.Survivor));
+        var dumpCard = (MegaCrit.Sts2.Core.Models.CardModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MegaCrit.Sts2.Core.Models.Cards.StrikeSilent));
+        var shivProto = (MegaCrit.Sts2.Core.Models.CardModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MegaCrit.Sts2.Core.Models.Cards.Shiv));
+        var optDump = new Option(dumpCard, new() { [2]=null }, true);
+        var optSurv = new Option(handCard, new() { [-1]=null }, true);
+        var optDance = new Option(genCard, new() { [-1]=null }, true);
+        var optShiv1 = new Option(shivProto, new() { [2]=null }, false, Generator: genCard, GeneratorIndex: 2);
+        var optShiv2 = new Option(shivProto, new() { [2]=null }, false, Generator: genCard, GeneratorIndex: 2);
+        Option[] silentOpts = [optDump, optSurv, optDance, optShiv1, optShiv2];
+        if (Parse("{\"plays\":[[3,2]]}", silentOpts) != null || Parse("{\"plays\":[[1,-1],[3,2]]}", silentOpts) != null)
+            throw new Exception("Accepted generated Shiv before its generator card");
+        var comboJson = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
+            "{\"undoEnd\":false,\"plays\":[[1,-1],[2,-1],[3,2],[4,2]],\"picks\":[[1,0]]}");
+        var comboPlan = CombatBots.Parse(comboJson, silentOpts);
+        if (comboPlan?.Count != 4) throw new Exception("Rejected valid Survivor + BladeDance + Shivs single-batch plan");
+        var parsedPicks = CombatBots.ParsePicks(comboJson, silentOpts, comboPlan);
+        if (parsedPicks.Count != 1 || parsedPicks[1].Length != 1 || !ReferenceEquals(parsedPicks[1][0], dumpCard))
+            throw new Exception("Failed to bind Survivor discard pick to Strike");
+        var badPickJson = System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(
+            "{\"plays\":[[0,2],[1,-1]],\"picks\":[[1,0]]}");
+        var badPickPlan = CombatBots.Parse(badPickJson, silentOpts)!;
+        if (CombatBots.ParsePicks(badPickJson, silentOpts, badPickPlan).Count != 0)
+            throw new Exception("Allowed preselecting an already-played card for later discard");
+
+        var refine = (MegaCrit.Sts2.Core.Models.CardModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MegaCrit.Sts2.Core.Models.Cards.RefineBlade));
+        var wrought = (MegaCrit.Sts2.Core.Models.CardModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MegaCrit.Sts2.Core.Models.Cards.WroughtInWar));
+        var summon = (MegaCrit.Sts2.Core.Models.CardModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MegaCrit.Sts2.Core.Models.Cards.SummonForth));
+        var blade = (MegaCrit.Sts2.Core.Models.CardModel)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(MegaCrit.Sts2.Core.Models.Cards.SovereignBlade));
+        Option[] regentTurn1 = [
+            new Option(refine, new() { [-1]=null }, true, Cost: 1),
+            new Option(wrought, new() { [2]=null }, true, Cost: 1),
+            new Option(summon, new() { [-1]=null }, true, Cost: 1),
+            new Option(blade, new() { [2]=null }, false, Cost: 2, Generator: refine, GeneratorIndex: 0),
+            new Option(blade, new() { [2]=null }, false, Cost: 2, Generator: wrought, GeneratorIndex: 1),
+            new Option(blade, new() { [2]=null }, false, Cost: 2, Generator: summon, GeneratorIndex: 2)
+        ];
+        // Forge + Forge + single SovereignBlade swing works in one batch.
+        if (Parse("{\"plays\":[[0,-1],[1,2],[3,2]]}", regentTurn1)?.Count != 3)
+            throw new Exception("Rejected Forge + Forge + SovereignBlade single-batch plan");
+        // Two non-SummonForth Forge cards cannot play SovereignBlade twice in one batch.
+        if (Parse("{\"plays\":[[0,-1],[3,2],[1,2],[4,2]]}", regentTurn1) != null)
+            throw new Exception("Accepted duplicate SovereignBlade play without SummonForth recall");
+        // Forge -> swing SovereignBlade -> SummonForth recall -> swing SovereignBlade again works!
+        if (Parse("{\"plays\":[[0,-1],[3,2],[2,-1],[5,2]]}", regentTurn1)?.Count != 4)
+            throw new Exception("Rejected valid Forge -> SovereignBlade -> SummonForth -> SovereignBlade double swing");
+
+        Option[] regentBladeInHand = [
+            new Option(blade, new() { [2]=null }, true, Cost: 2),
+            new Option(summon, new() { [-1]=null }, true, Cost: 1),
+            new Option(blade, new() { [2]=null }, false, Cost: 2, Generator: summon, GeneratorIndex: 1)
+        ];
+        if (Parse("{\"plays\":[[0,2],[1,-1],[2,2]]}", regentBladeInHand)?.Count != 3)
+            throw new Exception("Rejected in-hand SovereignBlade -> SummonForth -> recalled SovereignBlade double swing");
+        if (Parse("{\"plays\":[[1,-1],[0,2],[2,2]]}", regentBladeInHand) != null ||
+            Parse("{\"plays\":[[1,-1],[2,2],[0,2]]}", regentBladeInHand) != null)
+            throw new Exception("Accepted playing both in-hand and virtual recalled SovereignBlade after one SummonForth");
     }
 }
 '@

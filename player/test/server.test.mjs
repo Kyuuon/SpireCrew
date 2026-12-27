@@ -15,19 +15,20 @@ test('multiple seats, dialogue, actions, cancellation and release over one pipe'
   const [game] = await entry
   t.after(() => { game.destroy(); client.destroy(); server.close() })
 
-  const seats = new Map(), releases = []
+  const seats = new Map(), releases = [], traced = []
   const player = {
+    lastStats: { retries: 1, window60s: 4 },
     models: async () => [{ id: 'mock' }],
-    play({ session, model, prompt, outputSchema, signal }) {
+    play({ session, model, prompt, outputSchema, signal, onRetry }) {
       assert.equal(model, 'mock')
       const work = Promise.withResolvers()
       signal.addEventListener('abort', () => work.reject(signal.reason))
-      seats.set(session, { ...work, signal, outputSchema, state: JSON.parse(prompt.split('\n').at(-1)) })
+      seats.set(session, { ...work, signal, outputSchema, onRetry, state: JSON.parse(prompt.split('\n').at(-1)) })
       return work.promise
     },
     async forget(id) { releases.push(id) }
   }
-  const done = connect(client, player)
+  const done = connect(client, player, entry => traced.push(entry))
   const lines = createInterface({ input: game })[Symbol.asyncIterator]()
   const send = request => game.write(JSON.stringify(request) + '\n')
   const read = async () => JSON.parse((await lines.next()).value)
@@ -56,8 +57,11 @@ test('multiple seats, dialogue, actions, cancellation and release over one pipe'
   assert.deepEqual(seats.get('alpha').state.results, ['played card'])
   seats.get('beta').resolve({ text: '{"pause":true,"say":"好","id":1,"extra":42}' })
   assert.deepEqual(await read(), { id: 2, pause: true, say: '好' })
+  seats.get('alpha').onRetry(46_500)
+  assert.deepEqual(await read(), { id: 1, retryMs: 46_500 })
   seats.get('alpha').resolve({ text: '{"action":{"plays":[]},"next":"end_turn"}', usage: { total: 21 } })
   assert.deepEqual(await read(), { id: 1, action: { plays: [] }, next:"end_turn", usage: { total: 21 } })
+  assert.ok(traced.some(e => e.kind === 'combat' && e.retries === 1 && e.window60s === 4))
   get(3, 'alpha', 'shop')
   get(4, 'beta', 'choice')
   send({ op: 'cancel', id: 3 })

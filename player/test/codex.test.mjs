@@ -210,3 +210,32 @@ test('only omit unchanged loadout and routes on the same live thread', async t =
   event('thread/closed',{threadId:'s1'})
   await send('t4','s2',reference,'loadout=deck1\nroutes=map1\nfirst')
 })
+
+test('rate-limit retry notification extends caller deadline and paces sibling seats during cooldown', async t => {
+  const { player, calls, event, finish } = mock(t)
+  const extensions = [], siblingExtensions = []
+  const one = player.play({ ...seat, onRetry: ms => extensions.push(ms) })
+  await setImmediate()
+  assert.equal(calls('turn/start').length, 1)
+  event('error', {
+    threadId: 's1', turnId: 't1', willRetry: true,
+    error: { message: '429 Too Many Requests: retry in 0.08s', codexErrorInfo: 'rateLimitExceeded' }
+  })
+  assert.equal(extensions.length, 1)
+  assert.ok(extensions[0] >= 19_000)
+
+  // Sibling seat starts while shared cooldown (~1000ms clamped minimum) is active:
+  // it reports retry extension immediately and waits locally instead of hammering turn/start.
+  const abortSibling = new AbortController()
+  const two = player.play({ ...seat, session: 'game-1/seat-2', signal: abortSibling.signal, onRetry: ms => siblingExtensions.push(ms) })
+  await setImmediate()
+  assert.equal(calls('thread/start').length, 2)
+  assert.equal(calls('turn/start').length, 1)
+  assert.equal(siblingExtensions.length, 1)
+  abortSibling.abort()
+  await assert.rejects(two, { name: 'AbortError' })
+
+  finish('s1', 't1', 'recovered')
+  assert.equal((await one).text, 'recovered')
+  assert.equal(player.lastStats.retries, 1)
+})

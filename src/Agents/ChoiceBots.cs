@@ -75,6 +75,8 @@ internal static partial class ChoiceBots
         public string Receipt(int[] picks) => name + ": " + (picks.Length == 0 ? "skipped" :
             string.Join(", ", picks.Select(i => labels?[i] ?? i.ToString())));
 
+        internal static string FormatChoice(object choice) => Label(choice);
+
         private static string Label(object choice)
         {
             if (choice is CardRewardAlternative extra) return extra.OptionId+" "+extra.Title.GetFormattedText();
@@ -97,7 +99,19 @@ internal static partial class ChoiceBots
         public Crew.Decision? Answer;
     }
 
+    private sealed record Preselection(object Source, object[]? Targets, string? AlternativeId);
     private static readonly Dictionary<Player, Queue<Pending>> Queues = [];
+    private static readonly Dictionary<Player, Preselection> Preselected = [];
+
+    internal static IReadOnlyList<CardModel> PeekRewardCards(CardReward reward) =>
+        reward.IsPopulated ? Capture.RewardCards(reward).Select(c => c.Card).ToArray() : [];
+
+    internal static string DescribeItem(object item) => Options.FormatChoice(item);
+
+    internal static void Preselect(Player player, object source, object[]? targets = null, string? alternativeId = null) =>
+        Preselected[player] = new(source, targets, alternativeId);
+
+    internal static void ClearPreselect(Player player) => Preselected.Remove(player);
 
     // The host handles queue bookkeeping even for seats delegated to another peer.
     [HarmonyPatch(typeof(GenericHookGameAction), nameof(GenericHookGameAction.SetChoiceContext))]
@@ -126,6 +140,7 @@ internal static partial class ChoiceBots
     {
         ReleaseManual();
         Queues.Clear();
+        Preselected.Clear();
     }
 
     public static void Tick(Player player)
@@ -150,6 +165,7 @@ internal static partial class ChoiceBots
         if (!SeatControl.Drives(slot) || current.Submitted != null || SeatActions.Busy(player.NetId)) return;
         if (Manual.Controls(player.NetId))
         {
+            Preselected.Remove(player);
             Crew.CancelDecision(slot, current);
             current.Captured = null;
             ManualChoice(player, slot, current);
@@ -158,6 +174,7 @@ internal static partial class ChoiceBots
         if (ReferenceEquals(selection?.Pending, current)) ReleaseManual();
         if (Crew.Paused(slot) || Crew.Retrying(slot))
         {
+            if (Crew.Paused(slot)) Preselected.Remove(player);
             current.Captured = null;
             return;
         }
@@ -178,8 +195,35 @@ internal static partial class ChoiceBots
             throw new InvalidOperationException($"原版选择要求 {options.Min} 张，只有 {count} 张可选");
         if (count==0 || !options.Cancelable && options.Min==1 && count==1 && !options.Prefs.RequireManualConfirmation)
         {
+            Preselected.Remove(player);
             Submit(player, current, options, count==0 ? [] : [0]);
             return;
+        }
+        if (Preselected.Remove(player, out var pre) && ReferenceEquals(options.Source, pre.Source))
+        {
+            int[]? preChosen = null;
+            if (pre.AlternativeId != null)
+            {
+                int idx = Array.FindIndex(options.Candidates, c => c is CardRewardAlternative alt && alt.OptionId == pre.AlternativeId);
+                if (idx >= 0) preChosen = [idx];
+            }
+            else if (pre.Targets is { Length: > 0 })
+            {
+                var mapped = new List<int>(pre.Targets.Length);
+                foreach (var target in pre.Targets)
+                {
+                    int idx = Array.FindIndex(options.Candidates, c => ReferenceEquals(c, target));
+                    if (idx < 0 || mapped.Contains(idx)) { mapped.Clear(); break; }
+                    mapped.Add(idx);
+                }
+                if (mapped.Count == pre.Targets.Length) preChosen = mapped.ToArray();
+            }
+            else if (pre.Targets is { Length: 0 }) preChosen = [];
+            if (preChosen != null && options.Accepts(preChosen))
+            {
+                Submit(player, current, options, preChosen);
+                return;
+            }
         }
         // Refresh the candidate snapshot when we actually ask, including after a wait.
         if (!Crew.Decide(slot,current,"choice",()=> (cached ? current.Captured=current.Read() : options).Prompt(),

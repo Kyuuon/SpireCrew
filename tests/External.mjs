@@ -137,13 +137,15 @@ try {
                         break;
                     }
                     assert.equal(observation.session, lost.observation.session);
-                    assert.deepEqual(observation.results, lost.observation.results);
                     // The human may have ended during the timeout. Preserve the original
                     // hand and targets, but require fresh team state when that happened.
                     const initial = lost.observation.options;
                     const hostReady = observation.options.includes(' ready=True');
                     if (late && Number(process.env.CREW_HUMAN_MS) <= 10_000)
                         assert.ok(hostReady, 'The retry missed the human ending their turn');
+                    const expectedResults = hostReady && !initial.includes(' ready=True')
+                        ? [...lost.observation.results, '创建者 · 结束了回合'] : lost.observation.results;
+                    assert.deepEqual(observation.results, expectedResults);
                     const expected = hostReady ? initial.replace(' ready=False', ' ready=True') : initial;
                     assert.equal(observation.options.slice(0, expected.length), expected);
                     assert.notEqual(id, lost.id);

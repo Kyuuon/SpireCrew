@@ -178,10 +178,10 @@ internal static partial class ChoiceBots
                     choices.Add(extras[i]);
                     indices.Add(cards.Count + i);
                 }
-                return new(name, choices.ToArray(), 1, 1) { Creations = cards, RewardIndices = indices.ToArray() };
+                return new(name, choices.ToArray(), 1, 1) { Source = reward, Creations = cards, RewardIndices = indices.ToArray() };
             });
 
-        private static readonly AccessTools.FieldRef<CardReward, List<CardCreationResult>> RewardCards =
+        internal static readonly AccessTools.FieldRef<CardReward, List<CardCreationResult>> RewardCards =
             AccessTools.FieldRefAccess<CardReward, List<CardCreationResult>>("_cards");
 
         private static Task<PlayerChoiceResult> GridRewards(PlayerChoiceSynchronizer sync, Player player, uint id,
