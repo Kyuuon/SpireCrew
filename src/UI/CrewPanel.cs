@@ -138,6 +138,7 @@ internal static partial class CrewPanel
         Hidden=!Hidden;
         if (Hidden)
         {
+            Expanded=false;
             panel.Visible=false;
             transient=false;
             CrewEffects.Clear();
@@ -155,6 +156,7 @@ internal static partial class CrewPanel
 
     public static void Clear()
     {
+        Expanded=false;
         lines.Clear();
         voiceMessage=null;
         if (root==null) return;
@@ -168,6 +170,7 @@ internal static partial class CrewPanel
     [HarmonyPrefix,HarmonyPatch(typeof(NGame),nameof(NGame._Input))]
     private static bool Hotkeys(NGame __instance,InputEvent inputEvent)
     {
+        if (teamVisible && inputEvent is InputEventMouseMotion motion) TeamPointer=motion.Position;
         if (root==null || inputEvent is not InputEventKey k) return true;
         if (!CrewKeys.Handle(k))
         {
@@ -218,5 +221,6 @@ internal static partial class CrewPanel
         }
         UpdateChat();
         if (panel.Visible) UpdateSettings(LocalPlayers.Owns(selected),n);
+        UpdateTeamHud();
     }
 }

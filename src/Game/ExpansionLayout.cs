@@ -56,7 +56,8 @@ internal static class ExpansionLayout
     [HarmonyPostfix, HarmonyPatch(typeof(NMultiplayerPlayerStateContainer), nameof(NMultiplayerPlayerStateContainer.Initialize))]
     private static void FitHealthBars(NMultiplayerPlayerStateContainer __instance, RunState runState)
     {
-        if (runState.Players.Count > 5 && runState.Players.Any(p => LocalPlayers.IsSeat(p.NetId)))
-            __instance.Scale = Vector2.One * (5f / runState.Players.Count);
+        // Six full rows fit between the relic bar and the default chat position.
+        if (runState.Players.Count > 6 && runState.Players.Any(p => LocalPlayers.IsSeat(p.NetId)))
+            __instance.Scale = Vector2.One * (6f / runState.Players.Count);
     }
 }

@@ -45,6 +45,15 @@ internal static class RoomBots
     private static readonly AccessTools.FieldRef<TreasureRoomRelicSynchronizer,List<TreasureRoomRelicSynchronizer.PlayerVote>> RelicVotes =
         AccessTools.FieldRefAccess<TreasureRoomRelicSynchronizer,List<TreasureRoomRelicSynchronizer.PlayerVote>>("_votes");
 
+    internal static MapPoint? ConfirmedDestination(Player player)
+    {
+        var sync = Game.MapSelectionSynchronizer;
+        var votes = MapVotes(sync);
+        int slot = player.RunState.GetPlayerSlotIndex(player);
+        return (uint)slot < votes.Count && votes[slot] is { } vote && vote.mapGenerationCount == sync.MapGenerationCount
+            ? player.RunState.Map.GetPoint(vote.coord) : null;
+    }
+
     internal static int Majority(IEnumerable<(int Index,bool Owner)> votes)
     {
         int owner=-1;

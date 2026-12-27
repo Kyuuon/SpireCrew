@@ -26,6 +26,7 @@ using MegaCrit.Sts2.Core.Nodes.CommonUi;
 using MegaCrit.Sts2.Core.Nodes.Events;
 using MegaCrit.Sts2.Core.Nodes.Ftue;
 using MegaCrit.Sts2.Core.Nodes.GodotExtensions;
+using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using MegaCrit.Sts2.Core.Nodes.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens.CharacterSelect;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
@@ -415,6 +416,7 @@ internal static partial class Smoke
         Plans.Clear(); Played.Clear(); Ended.Clear();
     }
     private static bool isHost, attemptedCard, said, requestedSeats, lobbySaid, lobbyChat;
+    private static bool checkedVote;
     private static ulong lobbyChatAt;
     private static JoinFlow? flow;
     private static Task<JoinResult>? joining;
@@ -443,8 +445,8 @@ internal static partial class Smoke
         if (!checkedPath)
         {
             var path = OS.GetUserDataDir().TrimEnd('/', '\\');
-            isHost = Path.GetFileName(path).Equals("SpireCrewPeerHost", StringComparison.OrdinalIgnoreCase);
-            if (!isHost && !Path.GetFileName(path).Equals("SpireCrewPeerClient", StringComparison.OrdinalIgnoreCase))
+            isHost = Path.GetFileName(path).Equals("SpireCrew08PeerHost", StringComparison.OrdinalIgnoreCase);
+            if (!isHost && !Path.GetFileName(path).Equals("SpireCrew08PeerClient", StringComparison.OrdinalIgnoreCase))
             {
                 stopped = true;
                 GD.Print("[CrewTest] Disabled outside peer sandbox");
@@ -700,6 +702,7 @@ internal static partial class Smoke
             }
             if (combat != fight || round != fight.RoundNumber)
             {
+                if (!checkedVote) throw new Exception("Missing confirmed map vote in team list");
                 combat = fight;
                 round = fight.RoundNumber;
                 turnAt = now;
@@ -736,13 +739,32 @@ internal static partial class Smoke
         }
         if (NMapScreen.Instance is { IsOpen: true, IsTravelEnabled: true, IsTraveling: false } map)
         {
+            // Leave the first ballot open until the client has seen the host's confirmed vote.
+            if (!checkedVote)
+            {
+                var host=state.Players.Single(p=>p.NetId==1);
+                if (RoomBots.ConfirmedDestination(host) is {} destination)
+                {
+                    CrewPanel.Update();
+                    var row=NRun.Instance!.GlobalUi.MultiplayerPlayerContainer.GetChildren()
+                        .OfType<NMultiplayerPlayerState>().Single(r=>r.Player==host);
+                    var label=row.GetNode<Label>("CrewVote");
+                    if (!label.Visible || !label.Text.StartsWith($"第{destination.coord.col+1}列"))
+                        throw new Exception("Team vote label disagrees with the action queue");
+                    Log($"PASS {Role} confirmed vote {label.Text}");
+                    checkedVote=true;
+                    if (!isHost) next=now+900;
+                    return;
+                }
+                if (!isHost) return;
+            }
             if (run.MapSelectionSynchronizer.GetVote(me) != null) return;
             var point = UiHelper.FindAll<NMapPoint>(map).FirstOrDefault(p => p.State == MapPointState.Travelable && p.IsEnabled);
             if (point != null)
             {
                 Log($"vote {point.Point.coord}");
                 map.OnMapPointSelectedLocally(point);
-                next = now + 500;
+                next = now + 100;
             }
             return;
         }

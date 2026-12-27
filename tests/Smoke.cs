@@ -2,6 +2,9 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Events;
 using MegaCrit.Sts2.Core.Models.Potions;
 using MegaCrit.Sts2.Core.Commands;
+using MegaCrit.Sts2.Core.GameActions.Multiplayer;
+using MegaCrit.Sts2.Core.Models.Powers;
+using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Rooms;
@@ -47,6 +50,84 @@ internal static partial class Smoke
     private static readonly Dictionary<string,string> Goals=[];
     private static readonly HashSet<string> Observed=[];
     private static int supportAttempt;
+    private static Task? hudTest;
+    private static async Task CheckTeamHud(CombatState state)
+    {
+        var caster=state.Players[1];
+        var context=new ThrowingPlayerChoiceContext();
+        foreach (var player in state.Players)
+        {
+            var creature=player.Creature;
+            await PowerCmd.Apply<StrengthPower>(context,creature,3,creature,null,true);
+            await PowerCmd.Apply<DexterityPower>(context,creature,2,creature,null,true);
+        }
+        var source=state.CreateCard<MegaCrit.Sts2.Core.Models.Cards.Underworld>(caster);
+        await PowerCmd.Apply<UnderworldPower>(context,caster.Creature,1,caster.Creature,source,true);
+        var ally=state.Players[2];
+        var target=ally.Creature;
+        await PowerCmd.Apply<ThornsPower>(context,target,1,target,null,true);
+        await PowerCmd.Apply<WeakPower>(context,target,2,target,null,true);
+        await PowerCmd.Apply<VulnerablePower>(context,target,2,target,null,true);
+        await PowerCmd.Apply<FrailPower>(context,target,2,target,null,true);
+        await PowerCmd.Apply<RegenPower>(context,target,3,target,null,true);
+        await Task.Delay(350);
+        var rows=NRun.Instance!.GlobalUi.MultiplayerPlayerContainer.GetChildren()
+            .OfType<NMultiplayerPlayerState>().ToArray();
+        HBoxContainer Icons(NMultiplayerPlayerState r)=>r.GetNode<HBoxContainer>("CrewPowers");
+        var owner=rows.Single(r=>r.Player==caster);
+        var icons=Icons(owner);
+        var many=Icons(rows.Single(r=>r.Player==ally));
+        Check(many.GetChildCount()==6 && many.GetChild(5).GetChild<Label>(0).Text=="+2",
+            "seven status effects collapse to five and a count");
+        Check(rows.Length==state.Players.Count && rows.All(r=>Icons(r).Visible && Icons(r).GetChildCount()>=2),
+            "visible status for every player");
+        Check(rows.All(r=>r.GetNode<HBoxContainer>("TopInfoContainer").GetChildren().OfType<Control>()
+            .Where(c=>c.Visible).All(c=>c.GetGlobalRect().End.X<Icons(r).GlobalPosition.X)),
+            "status icons clear long name and native counters");
+        var rects=rows.Select(r=>Icons(r).GetGlobalRect()).OrderBy(rect=>rect.Position.Y).ToArray();
+        Check(rects.Zip(rects.Skip(1)).All(pair=>pair.First.End.Y<pair.Second.Position.Y),
+            "adjacent status rows do not overlap");
+        Log($"team rows={rows.Length} icon height={rects[0].Size.Y} from={rects[0].Position.Y} to={rects[^1].End.Y}");
+        Check(rows.All(r=>!r.GetNode<Label>("CrewVote").Visible),"no stale map votes in combat");
+        Check(icons.GetChildCount()==3 && icons.GetChild<Control>(0).GetChild<TextureRect>(0).Texture==
+            caster.Creature.Powers.OfType<UnderworldPower>().Single().Icon,"co-op buff sorted first");
+        Check(icons.GetChildren().Cast<Control>().All(c=>c.MouseFilter==Control.MouseFilterEnum.Ignore),
+            "icons leave original clicks untouched");
+        var viewport=NGame.Instance!.GetViewport();
+        void Move(Vector2 p)=>viewport.PushInput(new InputEventMouseMotion { Position=p,GlobalPosition=p },true);
+        var icon=icons.GetChild<Control>(0);
+        Move(icon.GetGlobalTransformWithCanvas()*(icon.Size/2));
+        await Task.Delay(380);
+        Log($"status hover {viewport.GetTexture().GetImage().SavePng("user://buffs.png")}");
+        Move(new Vector2(750,190));
+        var settings=Crew.Config(1);
+        var expand=CrewPanel.Prefs.Keys.GetValueOrDefault(CrewKeys.Slot.Expand,new(Key.F8));
+        TestKeyboard.Send(expand.Code,true,ctrl:expand.Ctrl);
+        await Task.Delay(400);
+        Check(CrewPanel.Expanded && icons.GetChildCount()==3+caster.PlayerCombatState!.Hand.Cards.Count &&
+            icons.GetChildCount()>3 && Crew.Config(1)==settings && !settings.ViewHands,
+            $"{expand.Label} hand view independent of agent permissions");
+        Check(many.GetChildCount()==7+ally.PlayerCombatState!.Hand.Cards.Count,"expanded status includes folded effects");
+        Log($"expanded {viewport.GetTexture().GetImage().SavePng("user://expand.png")}");
+        TestKeyboard.Send(expand.Code,false,ctrl:expand.Ctrl);
+        await Task.Delay(230);
+        Check(!CrewPanel.Expanded && icons.GetChildCount()==3,$"{expand.Label} release collapses hand");
+        CrewPanel.HideAll();
+        Check(rows.All(r=>!Icons(r).Visible),"hide all clears status");
+        CrewPanel.HideAll();
+        CrewPanel.Prefs.TeamStatus=false;
+        CrewPanel.Update();
+        TestKeyboard.Send(expand.Code,true,ctrl:expand.Ctrl);
+        Check(rows.All(r=>!Icons(r).Visible) && !CrewPanel.Expanded,"team status off");
+        TestKeyboard.Send(expand.Code,false,ctrl:expand.Ctrl);
+        CrewPanel.Prefs.TeamStatus=true;
+        await PowerCmd.Apply<StrengthPower>(context,caster.Creature,1,caster.Creature,null,true);
+        await Until(()=>icons.Visible && icons.GetChildren().OfType<Control>().Any(c=>
+            c.GetChildren().OfType<Label>().Any(l=>l.Text=="4")),"stack value refreshed");
+        var first=icons.GetChild(0);
+        CrewPanel.Update();
+        Check(icons.GetChild(0)==first,"unchanged status retained");
+    }
     private static readonly TaskCompletionSource<string> delayed=new(TaskCreationOptions.RunContinuationsAsynchronously);
     public static Task<string> FixtureReply(Observation request) =>
         control && !rooms && request.Kind=="combat" && request.Seat==1 && !delayed.Task.IsCompleted
@@ -173,6 +254,7 @@ internal static partial class Smoke
     private static ulong started, next, turnAt, statusAt;
     private static CombatState? combat;
     private static Task? checkingUi;
+    private static bool sampledMap;
     private static int budget;
     private static string lastState = "";
     private static Task? selecting;
@@ -190,10 +272,10 @@ internal static partial class Smoke
         if (!checkedPath)
         {
             var path = OS.GetUserDataDir().TrimEnd('/', '\\');
-            if (!path.Replace('\\', '/').EndsWith(QuickReloadTest.Enabled ? "/SpireCrewPeerQuickSL" : "/SpireCrewSandbox", StringComparison.OrdinalIgnoreCase))
+            if (!path.Replace('\\', '/').EndsWith(QuickReloadTest.Enabled ? "/SpireCrew08PeerQuickSL" : "/SpireCrew08Sandbox", StringComparison.OrdinalIgnoreCase))
             {
                 stopped = true;
-                GD.Print("[CrewTest] Disabled outside SpireCrewSandbox");
+                GD.Print("[CrewTest] Disabled outside SpireCrew08Sandbox");
                 return;
             }
             checkedPath = true;
@@ -345,6 +427,7 @@ internal static partial class Smoke
                 turnAt = now;
                 if (ui && round == 1)
                 {
+                    Crew.Rename(1,"路过的七海不想上班");
                     ChatAnswer="{}";
                     TeamChat.Send("@2 我先打左边");
                     if (Crew.Paused(2)) throw new Exception("plain speech changed pause");
@@ -358,12 +441,15 @@ internal static partial class Smoke
                     Log("PASS natural dialogue controlled by model response");
                     ChatAnswer="""{"say":"我会先看一下对面的伤害。"}""";
                     TeamChat.Send("@1 这轮准备怎么打？");
+                    hudTest=CheckTeamHud(fight);
                 }
                 if (ui && round == 2) CrewPanel.Toggle();
                 if (ui && round == 3) CrewPanel.SampleEffects(true);
                 submitted = false;
                 Log($"turn={round} players={state.Players.Count} enemies={string.Join(",", fight.Enemies.Select(c => c.CurrentHp))}");
             }
+            if (hudTest is { IsCompleted:false }) return;
+            hudTest?.GetAwaiter().GetResult();
             if (!submitted && now - turnAt >= (ulong)budget && !CombatManager.Instance.IsPlayerReadyToEndTurn(me))
             {
                 submitted = true;
@@ -399,6 +485,23 @@ internal static partial class Smoke
         if (NMapScreen.Instance is { IsOpen: true, IsTravelEnabled: true, IsTraveling: false } map)
         {
             if (run.MapSelectionSynchronizer.GetVote(me) != null) return;
+            if (ui && !sampledMap)
+            {
+                sampledMap=true;
+                selecting=CheckMapLabels();
+                async Task CheckMapLabels()
+                {
+                    var rows=NRun.Instance!.GlobalUi.MultiplayerPlayerContainer.GetChildren()
+                        .OfType<NMultiplayerPlayerState>().ToArray();
+                    await Until(()=>rows.Count(r=>r.GetNodeOrNull<Label>("CrewVote")?.Visible==true)==requested,
+                        "map shows only submitted votes");
+                    Check(!rows.Single(r=>r.Player==me).GetNode<Label>("CrewVote").Visible,"no invented vote for host");
+                    // Wait for the map opening animation before capturing the ballot.
+                    await Task.Delay(5400);
+                    Log($"vote view {game.GetViewport().GetTexture().GetImage().SavePng("user://votes.png")}");
+                }
+                return;
+            }
             var point = UiHelper.FindAll<NMapPoint>(map).FirstOrDefault(p => p.State == MapPointState.Travelable && p.IsEnabled);
             if (point != null)
             {

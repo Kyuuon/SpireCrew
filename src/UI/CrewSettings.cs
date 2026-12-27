@@ -237,6 +237,8 @@ internal static partial class CrewPanel
         var ribbon=Check(channels,"弹幕",Prefs.Danmaku,v=>Prefs.Danmaku=v);
         Check(channels,"气泡",Prefs.Bubbles,v=>Prefs.Bubbles=v);
         Check(channels,"播报",Prefs.Speak,v=>{Prefs.Speak=v;if (!v) Voice.Stop();});
+        var status=Check(col,"队伍状态 · 战斗和地图",Prefs.TeamStatus,v=>Prefs.TeamStatus=v);
+        status.MouseEntered+=()=>status.TooltipText=$"队友栏显示状态层数和已确认的地图投票。金色菱形标记协作增益。按住 {CrewKeys.ExpandKey} 查看手牌。";
         Check(col,"允许 Agent 读取我发的队伍消息",Prefs.ShareChat,v=>{Prefs.ShareChat=v;input.PlaceholderText=ChatHint;})
             .TooltipText="关闭后，消息仅显示给真人，仍可用 /wait 和 /go 操作有权限的席位";
         var row=Row(col);

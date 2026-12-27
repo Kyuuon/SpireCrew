@@ -112,7 +112,7 @@ internal static partial class Crew
         }) seat.StopDecision();
         try
         {
-            var file = Path.Combine(folder, "seats.json");
+            var file = Path.Combine(folder, "seats-0.8.json");
             File.WriteAllText(file + ".tmp", JsonSerializer.Serialize(settings));
             File.Move(file + ".tmp",file,true);
             if (Models.Length>0) Notice = $"{Name(slot)} · 已保存";
@@ -126,7 +126,9 @@ internal static partial class Crew
         try
         {
             Directory.CreateDirectory(folder);
-            var file = Path.Combine(folder, "seats.json");
+            // The shared file may contain settings belonging to newer versions.
+            var file = Path.Combine(folder, "seats-0.8.json");
+            if (!File.Exists(file)) file = Path.Combine(folder, "seats.json");
             if (File.Exists(file)) settings = JsonSerializer.Deserialize<Dictionary<int,SeatSettings>>(File.ReadAllText(file)) ?? new();
         }
         catch (Exception ex) { Notice = $"读取本地设置失败 · {ex.Message}"; }

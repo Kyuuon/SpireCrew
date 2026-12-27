@@ -58,4 +58,5 @@ New-Item -ItemType Directory -Path "$root\dist" -Force | Out-Null
 New-SpireCrewArchive -Name 'SpireCrew' -Sources $modFiles -Prefix 'SpireCrew/'
 Copy-Item -LiteralPath "$root\dist\SpireCrew.zip" -Destination "$root\dist\SpireCrew-$built.zip" -Force
 New-SpireCrewArchive -Name 'SpireCrew-Player' -Sources $playerFiles
+Copy-Item -LiteralPath "$root\dist\SpireCrew-Player.zip" -Destination "$root\dist\SpireCrew-Player-$built.zip" -Force
 if ($Install) { Copy-SpireCrewPackage "$GameDir\mods\SpireCrew" }

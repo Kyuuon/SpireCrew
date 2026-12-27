@@ -21,7 +21,7 @@ $variables=@{
     CREW_BOTS="$Bots"; CREW_HUMAN_MS="$HumanMs"; CREW_ROOMS=[int]$Rooms.IsPresent
     CREW_UI=[int]$Interface.IsPresent; CREW_CONTROL=[int]$Control.IsPresent
 }
-$seats=Join-Path $env:APPDATA 'SpireCrewSandbox\SpireCrew\seats.json'
+$seats=Join-Path $env:APPDATA 'SpireCrew08Sandbox\SpireCrew\seats-0.8.json'
 $originalSeats=$null
 if (Test-Path -LiteralPath $seats) { $originalSeats=[IO.File]::ReadAllBytes($seats) }
 $proc=$null

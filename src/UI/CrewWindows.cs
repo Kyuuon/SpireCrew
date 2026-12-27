@@ -1,4 +1,6 @@
 using Godot;
+using MegaCrit.Sts2.Core.Nodes.Rooms;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 
 namespace SpireCrew;
 
@@ -216,6 +218,24 @@ internal static class CrewWindows
                 }
             }
             var position = Edge + (ratio * room).Min(limitPosition) - pivot;
+            if (id=="chat" && !dragging)
+            {
+                var local=root.GetGlobalTransformWithCanvas().AffineInverse();
+                if (NMapScreen.Instance is {IsOpen:true} map)
+                {
+                    Avoid(map.GetNodeOrNull<Control>("%DrawButton"),45);
+                    Avoid(map.GetNodeOrNull<Control>("Back"),60);
+                }
+                else Avoid(NCombatRoom.Instance?.Ui?.EnergyCounterContainer,90);
+
+                void Avoid(Control? control,float gap)
+                {
+                    if (control==null || !control.IsVisibleInTree()) return;
+                    var rect=local*control.GetGlobalTransformWithCanvas()*new Rect2(Vector2.Zero,control.Size);
+                    if (rect.Grow(gap).Intersects(new Rect2(position,window.Size)))
+                        position.Y=Math.Max(Margin,rect.Position.Y-window.Size.Y-gap);
+                }
+            }
             if (!window.Position.IsEqualApprox(position)) window.Position = position;
         }
     }

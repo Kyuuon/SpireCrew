@@ -5,7 +5,7 @@ param(
 $ErrorActionPreference='Stop'
 $tools=Join-Path (Split-Path -Parent $PSScriptRoot) '.tools'
 $box=if ($Role) { Join-Path $tools "peer\$Role" } else { Join-Path $tools 'sandbox' }
-$userDir=if ($Role) { "SpireCrewPeer$Role" } else { 'SpireCrewSandbox' }
+$userDir=if ($Role) { "SpireCrew08Peer$Role" } else { 'SpireCrew08Sandbox' }
 if (Get-Process SlayTheSpire2 -ErrorAction Ignore | Where-Object { $_.Path -eq "$box\SlayTheSpire2.exe" }) {
     throw "Sandbox already running: $box"
 }

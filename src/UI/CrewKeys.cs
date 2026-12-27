@@ -11,15 +11,15 @@ namespace SpireCrew;
 
 internal static class CrewKeys
 {
-    internal enum Slot { Panel, Voice, Hide, Chat, Transfer }
+    internal enum Slot { Panel, Voice, Hide, Chat, Transfer, Expand }
     internal readonly record struct Chord(Key Code, bool Ctrl = false, bool Shift = false, bool Alt = false, bool Meta = false)
     {
         [JsonIgnore]
         public string Label => (Ctrl ? "Ctrl+" : "") + (Alt ? "Alt+" : "") +
             (Shift ? "Shift+" : "") + (Meta ? "Meta+" : "") + OS.GetKeycodeString(Code);
     }
-    private static readonly string[] Titles = ["队友设置", "听写输入", "隐藏界面", "队伍聊天", "接管 / 交还"];
-    private static readonly Chord[] Defaults = [new(Key.F7), new(Key.F9), new(Key.F7, Ctrl:true), new(Key.Enter), new(Key.F6, Ctrl:true)];
+    private static readonly string[] Titles = ["队友设置", "听写输入", "隐藏界面", "队伍聊天", "接管 / 交还", "展开队伍"];
+    private static readonly Chord[] Defaults = [new(Key.F7), new(Key.F9), new(Key.F7, Ctrl:true), new(Key.Enter), new(Key.F6, Ctrl:true), new(Key.F8)];
     private static readonly Chord[] Keys = [..Defaults];
     private static readonly Button[] Buttons = new Button[Keys.Length];
     private static readonly HashSet<Key> Consumed = [];
@@ -28,6 +28,7 @@ internal static class CrewKeys
     private static int listening = -1;
     private static SceneTree tree = null!;
     public static string SwitchKey => Keys[(int)Slot.Transfer].Label;
+    public static string ExpandKey => Keys[(int)Slot.Expand].Label;
     public static string PanelKey => Keys[(int)Slot.Panel].Label;
 
     public static void Build(VBoxContainer parent)
@@ -179,6 +180,8 @@ internal static class CrewKeys
     private static void LostFocus()
     {
         Consumed.Clear();
+        CrewPanel.Expanded=false;
+        CrewPanel.TeamPointer=null;
         if (listening >= 0) Refresh();
     }
 
@@ -189,6 +192,7 @@ internal static class CrewKeys
         if (code == Key.None) return false;
         if (!k.Pressed)
         {
+            if (code==Keys[(int)Slot.Expand].Code) CrewPanel.Expanded=false;
             return Consumed.Remove(code);
         }
         if (k.Echo) return Consumed.Contains(code);
@@ -212,6 +216,8 @@ internal static class CrewKeys
         }
         if (index < 0) return false;
         var slot = (Slot)index;
+        if (slot==Slot.Expand && (!TeamChat.Available || CrewPanel.Hidden || !CrewPanel.Prefs.TeamStatus ||
+            NRun.Instance==null || NOverlayStack.Instance?.ScreenCount>0)) return false;
         if (slot is Slot.Voice or Slot.Chat && !TeamChat.Available) return false;
         if (slot == Slot.Chat && (NOverlayStack.Instance?.ScreenCount > 0 ||
             (code == Key.Enter && focus != null))) return false;
@@ -220,6 +226,7 @@ internal static class CrewKeys
         Consumed.Add(code);
         switch (slot)
         {
+            case Slot.Expand: CrewPanel.Expanded=true; break;
             case Slot.Panel: CrewPanel.Toggle(); break;
             case Slot.Hide: CrewPanel.HideAll(); break;
             case Slot.Chat: CrewPanel.FocusChat(); break;

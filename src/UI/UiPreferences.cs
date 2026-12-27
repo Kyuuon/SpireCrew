@@ -7,6 +7,7 @@ namespace SpireCrew;
 internal sealed class UiPreferences
 {
     public bool Chat { get; set; } = true;
+    public bool TeamStatus { get; set; } = true;
     public bool Danmaku { get; set; }
     public bool Bubbles { get; set; }
     public bool ShareChat { get; set; } = true;
@@ -21,7 +22,7 @@ internal sealed class UiPreferences
     public Dictionary<string,CrewColors.Ink> Colors { get; set; } = [];
     public Dictionary<CrewKeys.Slot,CrewKeys.Chord> Keys { get; set; } = [];
 
-    private static readonly string Path = ProjectSettings.GlobalizePath("user://SpireCrew/ui.json");
+    private static readonly string Path = ProjectSettings.GlobalizePath("user://SpireCrew/ui-0.8.json");
     private static readonly JsonSerializerOptions Json = new()
     {
         RespectNullableAnnotations = true,
@@ -30,10 +31,11 @@ internal sealed class UiPreferences
 
     public static UiPreferences Load(int fontCount)
     {
-        if (!File.Exists(Path)) return new();
+        string source = File.Exists(Path) ? Path : ProjectSettings.GlobalizePath("user://SpireCrew/ui.json");
+        if (!File.Exists(source)) return new();
         try
         {
-            var ui = JsonSerializer.Deserialize<UiPreferences>(File.ReadAllText(Path),Json) ?? new();
+            var ui = JsonSerializer.Deserialize<UiPreferences>(File.ReadAllText(source),Json) ?? new();
             ui.Face = Math.Clamp(ui.Face,0,fontCount-1);
             ui.Size = Math.Clamp(ui.Size,14,36);
             ui.Opacity = Math.Clamp(ui.Opacity,0,100);

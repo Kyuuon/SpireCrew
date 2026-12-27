@@ -1,4 +1,5 @@
 using Godot;
+using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 
 namespace SpireCrew;
 
@@ -180,7 +181,9 @@ internal static partial class CrewPanel
             return;
         }
         if (!stream.IsVisibleInTree() || stream.Size.X<=0) return;
-        float y=stream.Size.Y;
+        float left=NMapScreen.Instance is { IsOpen:true } ? Math.Max(0,68-stream.GlobalPosition.X) : 0;
+        float width=Math.Max(1,stream.Size.X-left);
+        float y=stream.Size.Y-4;
         float floor=Math.Max(0,y-(FontSize*1.55f+4)*recent.Count);
         long now=(long)Time.GetTicksMsec();
         foreach (var v in recent)
@@ -189,12 +192,12 @@ internal static partial class CrewPanel
             long age=now-v.GetMeta("at").AsInt64();
             if (age>10000) { v.Visible=false; continue; }
             if (y<=floor) { v.Position=new(0,-v.Size.Y-10); continue; }
-            if (v.Size.X!=stream.Size.X) v.Size=new(stream.Size.X,2);
-            float h=v.GetContentHeight()+3;
-            v.Size=new(stream.Size.X,h);
-            if(y-h < floor-6 && y<stream.Size.Y) { v.Position=new(0,-v.Size.Y-10); y=0; continue; }
+            if (v.Size.X!=width) v.Size=new(width,2);
+            float h=v.GetContentHeight()+Math.Max(5,FontSize*.25f);
+            v.Size=new(width,h);
+            if(y-h < floor-6 && y<stream.Size.Y-4) { v.Position=new(0,-v.Size.Y-10); y=0; continue; }
             y-=h;
-            v.Position=new(0,y);
+            v.Position=new(left,y);
             float alpha=Math.Clamp((10000-age)/750f,0,1);
             v.Modulate=new Color(1,1,1,alpha);
         }

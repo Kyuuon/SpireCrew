@@ -18,13 +18,18 @@ internal static class TestKeyboard
 
     public static void Press(Key key, uint unicode=0,bool ctrl=false)
     {
+        Send(key,true,unicode,ctrl);
+        Send(key,false,0,ctrl);
+    }
+
+    public static void Send(Key key,bool down,uint unicode=0,bool ctrl=false)
+    {
         var viewport=NGame.Instance!.GetViewport();
         if (!NGame.IsGameFocusedWindow()) GD.Print($"[CrewTest] Simulated foreground for {key}");
         injecting=true;
         try
         {
-            foreach (bool down in new[]{true,false})
-                viewport.PushInput(new InputEventKey{ Keycode=key,PhysicalKeycode=key,CtrlPressed=ctrl,Pressed=down,Unicode=down ? unicode : 0 },true);
+            viewport.PushInput(new InputEventKey{ Keycode=key,PhysicalKeycode=key,CtrlPressed=ctrl,Pressed=down,Unicode=unicode },true);
         }
         finally { injecting=false; }
     }
@@ -152,7 +157,7 @@ internal static partial class CrewPanel
         var previous=CrewKeys.PanelKey;
         Tap(key);
         TestKeyboard.Press(Key.F9);
-        var status=pages[3].GetChild<VBoxContainer>(0).GetChild<HBoxContainer>(5).GetChild<Label>(0);
+        var status=pages[3].GetChild<VBoxContainer>(0).GetChildren().Last().GetChild<Label>(0);
         Check(CrewKeys.PanelKey==previous && key.TooltipText==previous && status.Text.Contains("F9"),"conflicting key rejected");
         await Shot("warning");
         Tap(key);
