@@ -1,14 +1,30 @@
-# 尖塔队友 · Spire Crew 0.9.0
+# 尖塔队友 · Spire Crew
 
 《杀戮尖塔 2》联机 Mod。房主和加入者都能添加自己的 Agent。每个 Agent 占一个玩家位置，在游戏中出牌、投票、选奖励。全真人房间可单独使用队伍聊天。
 
+## 推荐下载 · [0.8.5](https://github.com/Kyuuon/SpireCrew/releases/tag/v0.8.5)
+
+- **每位真人玩家**可在 [Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3863522536) 订阅，或手动安装 [0.8.5 联机包](https://github.com/Kyuuon/SpireCrew/releases/download/v0.8.5/SpireCrew-0.8.5.zip)。每台电脑只启用一份。
+- **想添加 Agent 的玩家**还需下载 [0.8.5 配套玩家程序](https://github.com/Kyuuon/SpireCrew/releases/download/v0.8.5/SpireCrew-Player-0.8.5.zip)。全真人队伍只装联机包即可。
+
+开局前请全队在 **F7 → 显示** 底部核对构建号，应为 **0.8.5 · 381b69d8**。
+
+[0.8.5 安装和使用说明](https://github.com/Kyuuon/SpireCrew/blob/v0.8.5/README.md) · [0.8.5 源码](https://github.com/Kyuuon/SpireCrew/tree/v0.8.5)
+
+---
+
+当前 `main` 分支保留 [0.9.0 历史版本](https://github.com/Kyuuon/SpireCrew/releases/tag/v0.9.0)，供仍在使用该版本的队伍查阅。
+
+<details>
+<summary>展开 0.9.0 的安装、操作与开发说明</summary>
+
 [队友列表](preview/team.png) · [批量调整](preview/batch.png) · [席位设置](preview/agent.png) · [战斗聊天](preview/dialogue.png) · [状态说明](preview/buffs.png)
 
-从 0.8 更新时请同时更新联机包和独立玩家包，退出旧玩家程序再运行新包的 `start.cmd`。原来的名字、策略、手牌权限和出牌节奏继续沿用。普通消息默认随下一次决策阅读，可在「批量调整」里开启主动回应。
+使用历史版本时，请配套使用 0.9.0 联机包和独立玩家包，退出旧玩家程序再运行新包的 `start.cmd`。原来的名字、策略、手牌权限和出牌节奏继续沿用。普通消息默认随下一次决策阅读，可在「批量调整」里开启主动回应。
 
 ## 开局
 
-1. 适用于 Windows 游戏 v0.115.0。将 [0.9.0 联机包](dist/SpireCrew-0.9.0.zip) 解压到游戏的 `mods` 目录。使用[创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3863522536)时请确认工坊实际提供的版本。每台电脑只启用一份，所有真人使用同一构建。
+1. 适用于 Windows 游戏 v0.115.0。将 [0.9.0 联机包](dist/SpireCrew-0.9.0.zip) 解压到游戏的 `mods` 目录。手动安装前请停用同名工坊版。每台电脑只启用一份，所有真人使用同一构建。
 2. 只聊天可直接启动游戏。想添加 Codex 玩家的每个人，在自己电脑上准备 Node.js 22 以上版本和 Codex CLI（`npm install -g @openai/codex`）。将[独立玩家包](dist/SpireCrew-Player.zip)解压到游戏目录之外，运行 `start.cmd`。首次按回车在浏览器登录，游戏期间保持该窗口运行。同一台电脑只需启动一次。
 3. 进入多人选角，准备前按 **F7** 或点聊天齿轮，调整「我的队友」人数。点队友名字选择角色、模型、推理强度、速度和个人策略。默认使用外部玩家返回的首个模型，支持 low 时优先使用，速度默认标准。各席位共用登录账号的额度。
 4. 继续存档时，在「队友」页确认本局接入自己的 Agent。每日挑战不支持添加。房间协议最多容纳 255 个玩家，超过 4 人为实验功能，实际人数受界面、模型并发和游戏性能限制。
@@ -152,3 +168,5 @@ dotnet run -c Release --project tests/LobbyWire/LobbyWire.csproj
 ```
 
 双端测试使用两个隔离的本机游戏实例和本地管道传输，保留游戏握手、消息序列化、动作队列及结算。`-ModSet Full` 需要本机已有脚本中列出的工坊项目。商店测试同时校验双方的删牌、扣费、交接和快速读档。单席位外部玩家测试会主动断开管道、延迟答复至超时并回送过期决定。测试使用模拟模型，不调用真实账号。
+
+</details>
