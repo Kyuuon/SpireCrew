@@ -5,7 +5,7 @@ import { createConnection } from 'node:net';
 import { createInterface } from 'node:readline';
 import { setTimeout as sleep } from 'node:timers/promises';
 
-const pipe = String.raw`\\.\pipe\SpireCrew.Test.v1`;
+const pipe = String.raw`\\.\pipe\SpireCrew.Test.batch2`;
 const model = {
     id: 'probe', label: 'probe', efforts: ['low'], tiers: ['default'],
     tierLabels: {}, defaultEffort: 'low'
@@ -108,7 +108,7 @@ function combat(id, player, { seat, options }) {
 let socket = await connect();
 let lost, late, recovered = false;
 const send = message => socket.write(JSON.stringify(message) + '\n');
-const reply = (id, action) => send({ id, action, usage, model: model.id });
+const reply = (id, action) => send({ id, action, next: action.plays ? 'end_turn' : 'submit', usage, model: model.id });
 try {
     for (;;) {
         const lines = createInterface({ input: socket, crlfDelay: Infinity });
@@ -138,7 +138,14 @@ try {
                     }
                     assert.equal(observation.session, lost.observation.session);
                     assert.deepEqual(observation.results, lost.observation.results);
-                    assert.ok(observation.options.startsWith(lost.observation.options));
+                    // The human may have ended during the timeout. Preserve the original
+                    // hand and targets, but require fresh team state when that happened.
+                    const initial = lost.observation.options;
+                    const hostReady = observation.options.includes(' ready=True');
+                    if (late && Number(process.env.CREW_HUMAN_MS) <= 10_000)
+                        assert.ok(hostReady, 'The retry missed the human ending their turn');
+                    const expected = hostReady ? initial.replace(' ready=False', ' ready=True') : initial;
+                    assert.equal(observation.options.slice(0, expected.length), expected);
                     assert.notEqual(id, lost.id);
                     if (!late) {
                         reply(lost.id, { plays: [] });

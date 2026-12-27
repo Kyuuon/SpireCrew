@@ -9,10 +9,11 @@ internal static partial class CrewPanel
     private static VBoxContainer config=null!, team=null!;
     private static HBoxContainer roster=null!, character=null!, channels=null!, options=null!;
     private static OptionButton model=null!, strength=null!, tier=null!, hero=null!;
-    private static OptionButton startDelay=null!, playDelay=null!, grant=null!;
+    private static OptionButton startDelay=null!, playDelay=null!, maxWait=null!, grant=null!;
     private static Button hearTeam=null!, viewHands=null!;
     private static ulong[] teammates=[];
     private static readonly int[] StartTimes=[0,1500,3000,5000,8000], PlayTimes=[0,300,600,1000,1500];
+    private static readonly int[] WaitLimits=[1000,2000,3000,5000,8000,10000,15000,30000];
     private static LineEdit count=null!, style=null!, nickname=null!;
     private static readonly Dictionary<Follow,Button> follow=[];
     private static readonly List<VBoxContainer> pages=[];
@@ -174,6 +175,11 @@ internal static partial class CrewPanel
         startDelay=Pick(row,i=>Change(Crew.Config(selected) with {StartDelayMs=StartTimes[i]}));
         Text(row,"出牌间隔",Slate,17);
         playDelay=Pick(row,i=>Change(Crew.Config(selected) with {PlayDelayMs=PlayTimes[i]}));
+        row=Row(config);
+        Text(row,"主动等待上限",Slate,17);
+        maxWait=Pick(row,i=>Change(Crew.Config(selected) with {MaxWaitMs=WaitLimits[i]}));
+        maxWait.TooltipText="队员可以等得更短。到时重新查看局面，自行决定下一步。手动暂停不会自动恢复。";
+        Text(row,"到时重新看局面",Slate,15);
         row=Row(config);
         hearTeam=Btn(row,"读取队伍聊天",()=>Change(Crew.Config(selected) with {HearTeam=hearTeam.ButtonPressed}));
         viewHands=Btn(row,"查看队友手牌",()=>Change(Crew.Config(selected) with {ViewHands=viewHands.ButtonPressed}));
@@ -344,6 +350,7 @@ internal static partial class CrewPanel
         static string Seconds(int ms) => $"{ms/1000.0:0.##} 秒";
         LoadOptions(startDelay,StartTimes.Select(Seconds),Array.IndexOf(StartTimes,s.StartDelayMs));
         LoadOptions(playDelay,PlayTimes.Select(Seconds),Array.IndexOf(PlayTimes,s.PlayDelayMs));
+        LoadOptions(maxWait,WaitLimits.Select(Seconds),Array.IndexOf(WaitLimits,s.MaxWaitMs));
         teammates=SeatControl.Teammates;
         grant.GetParent<Control>().Visible=teammates.Length>0;
         LoadOptions(grant,teammates.Select((id,i)=>$"{i+1} · {TeamChat.Name(id)}").Prepend("仅自己"),

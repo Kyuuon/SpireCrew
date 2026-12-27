@@ -66,7 +66,7 @@ internal static partial class ChoiceBots
                 CardPile pile => $" from {pile.Type}",
                 _ => ""
             };
-            string skip = min == 0 || cancelable ? "[] = skip. " : "";
+            string skip = min == 0 || cancelable ? "skip with [] to decline. " : "";
             return $"Choose {min}..{Max} unique indexes (0-based) for {purpose}. " +
                 $"action = [index,...] in selection order. {skip}Options: " +
                 string.Join(" | ", Items.Select((s, i) => $"{i}={s}"));
@@ -77,16 +77,16 @@ internal static partial class ChoiceBots
 
         private static string Label(object choice)
         {
-            if (choice is CardRewardAlternative extra) return extra.OptionId;
-            if (choice is Player ally) return $"{ally.Character.Id.Entry} {ally.Creature.CurrentHp}/{ally.Creature.MaxHp}";
-            if (choice is RelicModel relic) return relic.Id.Entry;
+            if (choice is CardRewardAlternative extra) return extra.OptionId+" "+extra.Title.GetFormattedText();
+            if (choice is Player ally) return $"{Crew.PlayerName(ally)} {ally.Character.Id.Entry} {ally.Creature.CurrentHp}/{ally.Creature.MaxHp}";
+            if (choice is RelicModel relic) return relic.Id.Entry+" "+RoomBots.Format(relic.DynamicDescription);
             if (choice is IReadOnlyList<CardModel> bundle) return string.Join(", ", bundle.Select(Label));
             var card = (CardModel)choice;
             string text = $"{card.Id.Entry}{(card.IsUpgraded ? "+" : "")} {card.Type} {card.Rarity}";
             if (card.Enchantment is { } enchantment) text += $" {enchantment.Id.Entry} x{enchantment.Amount}";
             if (card.Affliction is { } affliction) text += $" {affliction.Id.Entry}";
             if (card.IsSlyThisTurn) text += " Sly";
-            return text;
+            return text+" "+RoomBots.CardText(card);
         }
     }
 
@@ -94,6 +94,7 @@ internal static partial class ChoiceBots
     {
         public Options? Captured;
         public string? Submitted;
+        public Crew.Decision? Answer;
     }
 
     private static readonly Dictionary<Player, Queue<Pending>> Queues = [];
@@ -136,12 +137,14 @@ internal static partial class ChoiceBots
         {
             queue.Dequeue();
             if (ReferenceEquals(selection?.Pending, current)) ReleaseManual();
-            Crew.CancelDecision(slot, current);
-            if (!active) return;
-            if (current.Confirmation.IsCompletedSuccessfully && current.Submitted != null)
+            if (active && current.Confirmation.IsCompletedSuccessfully && current.Submitted != null)
+            {
                 Crew.Record(slot, current.Submitted);
-            else if (current.Confirmation.IsFaulted)
+                current.Answer?.Complete(slot);
+            }
+            else if (active && current.Confirmation.IsFaulted)
                 Crew.Fail(slot, $"选项 #{current.Id} 同步失败");
+            Crew.CancelDecision(slot,current);
             return;
         }
         if (!SeatControl.Drives(slot) || current.Submitted != null || SeatActions.Busy(player.NetId)) return;
@@ -168,6 +171,7 @@ internal static partial class ChoiceBots
 
     private static void Choose(Player player, int slot, Pending current)
     {
+        bool cached=current.Captured!=null;
         var options = current.Captured ??= current.Read();
         int count = options.Candidates.Length;
         if (options.Min > options.Max && !options.Cancelable)
@@ -177,19 +181,24 @@ internal static partial class ChoiceBots
             Submit(player, current, options, count==0 ? [] : [0]);
             return;
         }
-        if (!Crew.Decide(slot, current, "choice", options.Prompt, out string action)) return;
+        // Refresh the candidate snapshot when we actually ask, including after a wait.
+        if (!Crew.Decide(slot,current,"choice",()=> (cached ? current.Captured=current.Read() : options).Prompt(),
+            options.Min==0 || options.Cancelable ? ["submit","skip"] : ["submit"],out var answer)) return;
+        options=current.Captured!;
+        count=options.Candidates.Length;
         current.Captured = null;
         // Rewards can change during an inference. Never carry the old index
         // across a reroll, including when two card models have the same ID.
         var live = current.Read();
         if (!options.SameAs(live)) return;
-        var chosen = Crew.ParseIndexes(action, options.Cancelable ? 0 : options.Min, options.Max, count);
+        var chosen = Crew.ParseIndexes(answer.Action,answer.Next=="skip" ? 0 : Math.Max(1,options.Min),answer.Next=="skip" ? 0 : options.Max,count);
         if (chosen == null || !options.Accepts(chosen))
         {
             Crew.Fail(slot, $"选项 #{current.Id} 的模型回复无效");
             return;
         }
-        Crew.Get(slot).Ready();
+        answer.Accept(slot);
+        current.Answer=answer;
         Submit(player, current, options, chosen);
     }
 

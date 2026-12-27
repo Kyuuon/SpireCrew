@@ -5,19 +5,19 @@ using System.Text.Json;
 namespace SpireCrew;
 
 internal sealed record Observation(string Session,int Seat,string Kind,string Options,object? State,
-    string[] Results,string? Message,SeatSettings Settings,string? Speaker=null,string[]? Team=null);
+    string[] Results,string? Message,SeatSettings Settings,string? Speaker=null,string[]? Team=null,string[]? Next=null);
 
 internal sealed record Reply(long Id,JsonElement Action,string? Say,bool? Pause,
-    Usage? Usage,string? Model,string? Error,ModelSpec[]? Models);
+    Usage? Usage,string? Model,string? Error,ModelSpec[]? Models,string? Next=null,string? SayAfter=null,int? WaitMs=null);
 
 // One provider per game instance. The other end starts independently.
 // Godot dispatches these continuations on the main thread, including cancellation.
 internal static class AgentLink
 {
 #if CREW_SMOKE
-    private const string PipeName="SpireCrew.Test.v1";
+    private const string PipeName="SpireCrew.Test.batch2";
 #else
-    private const string PipeName="SpireCrew.Player.v1";
+    private const string PipeName="SpireCrew.Player.batch2";
 #endif
     private static readonly JsonSerializerOptions Json=new(JsonSerializerDefaults.Web);
     private static readonly CancellationTokenSource Lifetime=new();

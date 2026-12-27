@@ -70,8 +70,13 @@ internal static partial class Smoke
         Log("switch key "+key);
         await Task.Delay(550);
         Check(run.MapSelectionSynchronizer.GetVote(bot)==null,"expired vote not resent");
+        Crew.Pause(1,false);
+        await Until(()=>Crew.Get(1).Waiting?.DurationMs==500,"seat waiting before manual takeover");
         TestKeyboard.Press(Key.F6,ctrl:true);
         Check(Manual.Controls(bot.NetId) && LocalContext.GetMe(state)==me,"control seat, keep network identity");
+        await Task.Delay(700);
+        Check(Crew.Get(1) is {Waiting:null,Current:null} &&
+            !Crew.Get(1).Results.Any(x=>x.Contains("主动等待已到期")),"takeover released the old wait without waking");
         var map=NMapScreen.Instance!;
         var point=UiHelper.FindAll<NMapPoint>(map).First(p=>p.State==MapPointState.Travelable && p.IsEnabled);
         map.OnMapPointSelectedLocally(point);
@@ -88,7 +93,7 @@ internal static partial class Smoke
         var session=Crew.Get(1).Session;
         Check(Crew.Get(1).Current!=null,"model request pending");
         Check(Manual.Switch(1),"take combat seat");
-        delayed.SetResult("""{"action":{"plays":[]},"say":"stale message"}""");
+        delayed.SetResult("""{"action":{"plays":[]},"next":"end_turn","say":"stale message"}""");
         await Task.Delay(600);
         Check(!CrewPanel.Transcript.Contains("stale message") && !CombatManager.Instance.IsPlayerReadyToEndTurn(bot),
             "late model answer ignored");
@@ -131,17 +136,23 @@ internal static partial class Smoke
         try
         {
             await PlayerCmd.SetEnergy(0,bot);
-            // Leave the manual end through the native action. The deterministic
-            // model will now end automatically with no energy.
+            // A fresh model answer must explicitly end again after the manual turn.
             CombatBots.Submit(run.ActionQueueSynchronizer,new UndoEndPlayerTurnAction(bot,turn.Number),bot.NetId);
-            await Until(()=>resumed==1 && manager.IsPlayerReadyToEndTurn(bot),"automatic end at zero energy");
+            await Until(()=>resumed==1 && manager.IsPlayerReadyToEndTurn(bot),"agent chose to end at zero energy");
             await Task.Delay(200);
             var actions=turn.Actions;
+            supportAttempt=-1;
+            await PlayerCmd.GainEnergy(1,bot);
+            await Until(()=>supportAttempt==0,"agent saw the first energy grant and chose keep");
+            await Task.Delay(200);
+            Check(resumed==1 && turn.Actions==actions && manager.IsPlayerReadyToEndTurn(bot),
+                "energy grant did not force undo");
             supportAttempt=1;
-            await PlayerCmd.GainEnergy(2,bot);
+            await PlayerCmd.GainEnergy(1,bot);
             await Until(()=>resumed==2 && turn.Actions>actions && manager.IsPlayerReadyToEndTurn(bot),
-                "automatic undo and agent play after teammate energy");
-            Check(supportAttempt==3,"retried one invalid plan, preserved model authority");
+                "agent chose undo and played after second energy grant");
+            Check(supportAttempt==3 && !CrewPanel.Transcript.Contains("不应发送"),
+                "invalid plan never announced success, undo and play used one valid answer");
             await Task.Delay(450);
             Check(resumed==2 && !Crew.Paused(1) && !manager.IsPlayerReadyToEndTurn(human) &&
                 Crew.Get(1).TurnCount==1,"one undo per grant, no loop or duplicate turn count");

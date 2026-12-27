@@ -57,7 +57,7 @@ internal static partial class Smoke
     private static readonly Dictionary<int,MapCoord> SubmittedVotes = [];
     private static readonly Dictionary<int,int> Events = [];
     private static bool observing, interrupted, resumed;
-    private static int verified, events, choices, forcedChoices, forcedVotes, mapChecks, contextChecks;
+    private static int verified, events, choices, forcedChoices, singleRouteVotes, mapChecks, contextChecks;
     private static IEnumerable<int> MySlots => Slots.Where(s => Owner(s) == Role);
     private static bool control;
     private static int TakenSeat => control ? MySlots.Last() : 0;
@@ -85,7 +85,8 @@ internal static partial class Smoke
             Log($"session seat={slot} key={JsonSerializer.Serialize(request.Session)}");
         }
         if (agent.Seat != slot) throw new Exception($"Session shared by {agent.Seat} and {slot}");
-        if (request.Kind != "chat" && request.Message != null)
+        if (request.Kind is not ("chat" or "combat") && request.Message != null &&
+            !(shop && request.Kind=="shop" && request.Message.EndsWith($"suggest-{Peer}")))
             throw new Exception($"Unexpected message in {request.Kind} request for slot {slot}");
         // Results may arrive on a chat, a decision that times out, or the next turn.
         foreach (string fact in request.Results)
@@ -144,7 +145,7 @@ internal static partial class Smoke
                     await Task.Delay(450);
                     selecting = TakeControl(request.Seat, player);
                     await selecting;
-                    return """{"action":{"plays":[]}}""";
+                    return """{"action":{"plays":[]},"next":"end_turn"}""";
                 }
                 await Until(() => RunManager.Instance.DebugOnlyGetState()!.Players
                     .Where(p => !LocalPlayers.IsSeat(p.NetId)).All(CombatManager.Instance.IsPlayerReadyToEndTurn),
@@ -166,14 +167,20 @@ internal static partial class Smoke
                 throw new Exception($"Foreign agent call on {Role} for {slot}");
             var agent = Receive(request);
             string kind = request.Kind, answer;
-            if (kind == "chat")
+            string? speech=null;
+            if (request.Message!=null)
             {
-                if (request.Message != $"peer-test-{Role}" || !ChatCalls.Add(slot))
+                if (request.Message!=$"创建者 · peer-test-{Role}" || !ChatCalls.Add(slot))
                     throw new Exception($"Misrouted or duplicate chat for {slot}");
-                string say = $"fixture-{Role}-{slot}";
-                agent.Chat.Add(request.Message);
-                agent.Chat.Add(say);
-                answer = JsonSerializer.Serialize(new { say });
+                speech=$"fixture-{Role}-{slot}";
+                agent.Chat.Add($"peer-test-{Role}");
+                agent.Chat.Add(speech);
+            }
+            if (kind=="chat") answer=JsonSerializer.Serialize(new {say=speech});
+            else if (kind=="combat" && speech!=null && request.Next!.Contains("keep"))
+            {
+                Replies[slot]=Replies.GetValueOrDefault(slot)+1;
+                return JsonSerializer.Serialize(new {say=speech,action=new {plays=Array.Empty<int[]>()},next="keep"});
             }
             else if (kind == "combat")
             {
@@ -198,11 +205,18 @@ internal static partial class Smoke
                 if (!request.Options.StartsWith($"ROOM {kind} slot={slot} count="))
                     throw new Exception($"Unexpected room request {kind} for {slot}");
                 answer = RoomAnswer(slot, kind);
+                if (answer=="[]")
+                {
+                    var skip=Regex.Match(request.Options,@"(?m)^(\d+) (离开商店|放弃剩余奖励|放弃遗物|跳过营火)");
+                    answer="["+skip.Groups[1].Value+"]";
+                }
             }
             if (answer.Length != 0)
             {
                 if (kind != "chat")
-                    answer = JsonSerializer.Serialize(new { action = JsonSerializer.Deserialize<JsonElement>(answer) });
+                    answer = JsonSerializer.Serialize(new { say=speech,action = JsonSerializer.Deserialize<JsonElement>(answer),
+                        next=kind switch { "combat"=>"end_turn",
+                            _=>answer=="[]" ? "skip" : "submit" } });
                 Replies[slot] = Replies.GetValueOrDefault(slot) + 1;
             }
             Log($"fixture slot={slot} kind={kind} turn={finished+1} delta={request.Results.Length} answer={answer}");
@@ -234,7 +248,7 @@ internal static partial class Smoke
         if (kind == "map")
         {
             var options = Routes();
-            if (options.Length == 1) throw new Exception($"Model called on forced path for {slot}");
+            if (options.Length==0) throw new Exception($"No map options for {slot}");
             Votes.Add(slot, options[0]);
             return "[0]";
         }
@@ -339,7 +353,7 @@ internal static partial class Smoke
         int slot = LocalPlayers.Slot(__0);
         if (slot <= 0 || !LocalPlayers.Owns(slot)) return;
         if (shop) return;
-        // A forced vote can be queued in the first frame before the smoke driver ticks.
+        // A vote can be queued in the first frame before the smoke driver ticks.
         if (__1 is RequestEnqueueActionMessage { action: NetVoteForMapCoordAction }) ObserveQueue();
         if (__1 is PlayerChoiceMessage)
         {
@@ -373,8 +387,8 @@ internal static partial class Smoke
             var vote = (NetVoteForMapCoordAction)action.ToNetAction();
             var routes = Routes();
             if (routes.Length == 1 && vote.destination?.coord == routes[0])
-                forcedVotes++;
-            else if (!Votes.Remove(slot, out var expected) || vote.destination?.coord != expected)
+                singleRouteVotes++;
+            if (!Votes.Remove(slot, out var expected) || vote.destination?.coord != expected)
                 wrongCall = $"Vote without matching model answer for {slot}";
             if (vote.destination is { } targetVote) SubmittedVotes[slot] = targetVote.coord;
             Voted.Add(slot);
@@ -445,8 +459,8 @@ internal static partial class Smoke
         if (!checkedPath)
         {
             var path = OS.GetUserDataDir().TrimEnd('/', '\\');
-            isHost = Path.GetFileName(path).Equals("SpireCrew08PeerHost", StringComparison.OrdinalIgnoreCase);
-            if (!isHost && !Path.GetFileName(path).Equals("SpireCrew08PeerClient", StringComparison.OrdinalIgnoreCase))
+            isHost = Path.GetFileName(path).Equals("SpireCrew085PeerHost", StringComparison.OrdinalIgnoreCase);
+            if (!isHost && !Path.GetFileName(path).Equals("SpireCrew085PeerClient", StringComparison.OrdinalIgnoreCase))
             {
                 stopped = true;
                 GD.Print("[CrewTest] Disabled outside peer sandbox");
@@ -496,11 +510,20 @@ internal static partial class Smoke
                         if (!said || prefs.Chat || prefs.Danmaku || prefs.Bubbles || prefs.Speak)
                             throw new InvalidOperationException("Chat displays did not stay disabled");
                         if (LocalCount > 0 && (!resumed || !Voted.SetEquals(MySlots) ||
-                            forcedVotes < LocalCount || mapChecks != LocalCount || contextChecks != 2 * LocalCount ||
+                            singleRouteVotes < LocalCount || mapChecks != LocalCount || contextChecks != 2 * LocalCount ||
                             Votes.Count > 0 || Events.Count > 0 || Choices.Count > 0 || Submitted.Count > 0 ||
                             verified != 3 * LocalCount - (isHost && TakenSeat != 1 ? 1 : 0)))
-                            throw new Exception($"Incomplete decisions resumed={resumed} maps={Voted.Count} forced={forcedVotes} context={contextChecks} events={events} plays={verified}");
-                        Log($"model actions checked sessions={Sessions.Count} plays={verified} forcedVotes={forcedVotes} mapContext={mapChecks} turnContext={contextChecks} events={events} choices={choices} forcedChoices={forcedChoices} resumedAfterHumans={resumed}");
+                            throw new Exception($"Incomplete decisions resumed={resumed} maps={Voted.Count} singleRoute={singleRouteVotes} context={contextChecks} events={events} plays={verified}");
+                        if (!control && requested>1)
+                            foreach (var agent in Sessions.Values)
+                            {
+                                var played=agent.Results.Where(x=>x.Contains(" · 打出 ")).ToArray();
+                                var ended=agent.Results.Where(x=>x.Contains(" · 结束了回合")).ToArray();
+                                if (played.Length==0 || ended.Length==0 || played.Concat(ended).Any(x=>x.StartsWith($"@{agent.Seat} ")))
+                                    throw new Exception($"Missing teammate actions or self echo at seat {agent.Seat}");
+                                Log($"teammate events for {agent.Seat}: {played[0]} / {ended[0]}");
+                            }
+                        Log($"model actions checked sessions={Sessions.Count} plays={verified} singleRouteVotes={singleRouteVotes} mapContext={mapChecks} turnContext={contextChecks} events={events} choices={choices} forcedChoices={forcedChoices} resumedAfterHumans={resumed}");
                         Log($"owned={string.Join(",", Slots.Where(LocalPlayers.Owns))} chatCalls={string.Join(",", ChatCalls)} tokens={string.Join(",", tokens)} displays=off");
                     }
                     if (!chat) Log($"chat transcript={string.Join(" | ", transcript)}");

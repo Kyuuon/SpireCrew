@@ -16,7 +16,7 @@ namespace SpireCrew;
 
 internal static partial class Smoke
 {
-    private static bool shop, invalid;
+    private static bool shop, invalid, heardSuggestion;
     private static readonly HashSet<int> Bought = [], Asked = [], Retried = [];
     private static TaskCompletionSource release = new();
     private static int ForeignSeat => Slots.First(s => Owner(s) != Role);
@@ -38,6 +38,15 @@ internal static partial class Smoke
     {
         int slot = request.Seat;
         if (!LocalPlayers.Owns(slot)) throw new Exception("Foreign agent received a local model request");
+        if (request.Kind=="shop" && !invalid && slot==MySlots.First() && !heardSuggestion)
+        {
+            if (request.Message==null) return """{"next":"wait","action":[]}""";
+            if (!request.Message.EndsWith($"suggest-{Peer}") || request.Next!.Contains("pause") ||
+                SeatControl.CanControl(slot,PeerId) || !request.Options.Contains("移除卡牌"))
+                throw new Exception("Invalid guest authority or missing live menu");
+            heardSuggestion=true;
+            Log("PASS guest suggestion reopened the shop without pause or control authority");
+        }
         Receive(request);
         switch (request.Kind)
         {
@@ -48,22 +57,25 @@ internal static partial class Smoke
                     request.Team.Any(x => x.Contains("private-")) || !ChatCalls.Add(slot))
                     throw new Exception($"Unexpected cross chat for {slot}: {JsonSerializer.Serialize(request)}");
                 return JsonSerializer.Serialize(new { say = $"heard-{Role}" });
+            case "map":
+                return """{"action":[],"next":"wait"}""";
             case "shop":
-                if (!Bought.Add(slot)) return """{"action":[]}""";
+                if (!Bought.Add(slot)) return JsonSerializer.Serialize(new {action=new[]{
+                    int.Parse(Regex.Match(request.Options,@"(?m)^(\d+) 离开商店").Groups[1].Value)},next="submit"});
                 var item = Regex.Match(request.Options, @"(?m)^(\d+) \d+金币 移除卡牌");
                 if (!item.Success) throw new Exception("Removal missing: " + request.Options);
-                return JsonSerializer.Serialize(new { action = new[] { int.Parse(item.Groups[1].Value) } });
+                return JsonSerializer.Serialize(new { action = new[] { int.Parse(item.Groups[1].Value) }, next="observe" });
             case "choice":
                 if (!Asked.Add(slot))
                 {
                     if (!invalid || !Retried.Add(slot) || Submitted.Contains(slot) || !release.Task.IsCompleted)
                         throw new Exception("Duplicate prompt or premature commit for shop removal");
                     Log($"automatic retry={slot} explicitly canceling");
-                    return """{"action":[]}""";
+                    return """{"action":[],"next":"skip"}""";
                 }
                 Log($"pending removal={slot} invalid={invalid}");
                 await release.Task;
-                return invalid ? """{"action":[-42]}""" : """{"action":[1]}""";
+                return invalid ? """{"action":[-42],"next":"submit"}""" : """{"action":[1],"next":"submit"}""";
             default:
                 throw new Exception($"Unexpected {request.Kind} in merchant test");
         }
@@ -137,6 +149,13 @@ internal static partial class Smoke
             OpenShop();
             await Wire.Barrier("merchants ready");
             foreach (var slot in MySlots) Crew.Pause(slot, false);
+            if (!fail)
+            {
+                await Until(()=>Crew.Get(MySlots.First()).Waiting!=null,"shop waiting for peer");
+                await Wire.Barrier("both shopping");
+                TeamChat.Send($"@{ForeignSeat} suggest-{Role}");
+                await Until(()=>heardSuggestion,"guest suggestion received in the active shop");
+            }
             await Until(() => Asked.SetEquals(MySlots), "Pending removals on every local seat");
             await Wire.Barrier("all seats choosing");
             release.TrySetResult();

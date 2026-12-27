@@ -2,6 +2,12 @@ using Environment = System.Environment;
 using System.Text.Json;
 using Godot;
 using MegaCrit.Sts2.Core.Runs;
+using MegaCrit.Sts2.Core.Combat;
+using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.RestSite;
+using MegaCrit.Sts2.Core.Map;
+using MegaCrit.Sts2.Core.Models;
+using MegaCrit.Sts2.Core.GameActions;
 
 namespace SpireCrew;
 
@@ -92,10 +98,11 @@ internal static partial class Crew
         if (!LocalPlayers.Owns(slot)) return;
         var old=Config(slot);
         s=s with {Name=CleanName(s.Name),StartDelayMs=Math.Clamp(s.StartDelayMs,0,15000),
-            PlayDelayMs=Math.Clamp(s.PlayDelayMs,0,3000)};
+            PlayDelayMs=Math.Clamp(s.PlayDelayMs,0,3000),MaxWaitMs=Math.Clamp(s.MaxWaitMs,1000,30000)};
         settings[LocalPlayers.LocalIndex(slot)] = s;
         var enabled=s.Follow & ~old.Follow;
         var seat=Get(slot);
+        if (s.MaxWaitMs!=old.MaxWaitMs) seat.LimitWait(s.MaxWaitMs);
         if (!s.HearTeam) seat.Team.Clear();
         if (old.Model!=s.Model || old.Effort!=s.Effort || old.Tier!=s.Tier)
         {
@@ -130,6 +137,8 @@ internal static partial class Crew
             var file = Path.Combine(folder, "seats-0.8.json");
             if (!File.Exists(file)) file = Path.Combine(folder, "seats.json");
             if (File.Exists(file)) settings = JsonSerializer.Deserialize<Dictionary<int,SeatSettings>>(File.ReadAllText(file)) ?? new();
+            foreach (var (slot,s) in settings)
+                if (s.MaxWaitMs is <1000 or >30000) settings[slot]=s with {MaxWaitMs=5000};
         }
         catch (Exception ex) { Notice = $"读取本地设置失败 · {ex.Message}"; }
         TeamWire.Spoken+=(sender,text)=>Hear(sender,text);
@@ -179,24 +188,115 @@ internal static partial class Crew
         }
         if (run is { IsGameOver:false } && LocalPlayers.Count>0)
         {
+            unsubscribe ??= Listen(RunManager.Instance);
             foreach (var player in run.Players)
             {
                 int slot=LocalPlayers.Slot(player.NetId);
                 if (slot==0) continue;
                 try
                 {
+                    var seat=Get(slot);
+                    seat.Asked=false;
                     ChoiceBots.Tick(player);
                     if (ChoiceBots.Busy(player) || !SeatControl.Drives(slot)) continue;
                     CombatBots.Tick(player);
                     RoomBots.Tick(player);
+                    if (!seat.Asked && seat.Direct.Count>0 && seat.Current==null && seat.Chat==null &&
+                        !Manual.Controls(player.NetId) && !SeatActions.Busy(player.NetId) && !RoomBots.Resolving(player) &&
+                        !RoomBots.Moving(player) && !RunManager.Instance.IsChangingRooms && CombatBots.CurrentTurn(player)==null)
+                    {
+                        var message=string.Join('\n',seat.Direct);
+                        var sender=seat.Sender;
+                        seat.ReleaseInput();
+                        _=Chat(slot,seat,message,sender,sender==LocalPlayers.Service?.NetId ? null : "队伍");
+                    }
                 }
                 catch (Exception e) { Fail(slot,"当前操作无法完成"); SpireCrewMod.Warn($"席位 {slot}",e); }
             }
         }
     }
 
+    // Bind once to the actual run. Local UI focus belongs to the human and
+    // cannot describe the other players' inputs.
+    private static Action? unsubscribe;
+    private static Action Listen(RunManager game)
+    {
+        var queue=game.ActionQueueSet;
+        var executor=game.ActionExecutor;
+        var combat=CombatManager.Instance;
+        var flavor=game.FlavorSynchronizer;
+        var rest=game.RestSiteSynchronizer;
+        var events=game.EventSynchronizer;
+        void Ping(Player p,MapCoord coord)
+        {
+            if (p.RunState.GameMode!=GameMode.Blitz && p.RunState.Map.GetPoint(coord) is {} point)
+                TeamActed(p,$"地图标点 {coord.row}行{coord.col+1}列 {point.PointType}");
+        }
+        void Chosen(RestSiteOption option,bool success,ulong id)
+        {
+            if (success && run?.GetPlayer(id) is {} p) TeamActed(p,"营火选择 "+option.OptionId);
+        }
+        void Voted(Player p)
+        {
+            if (events.GetPlayerVote(p) is {} index)
+                TeamActed(p,$"公共事件 {events.GetEventForPlayer(p).Id.Entry} 投票，原版选项 {index}");
+        }
+        void Executed(GameAction action)
+        {
+            if (action.Exception!=null) return;
+            // Finished includes no-ops when an earlier effect removed the card.
+            if (action is PlayCardAction {PlayerChoiceContext:not null} play)
+                TeamActed(play.Player,$"打出 {play.CardModelId.Entry} target={play.TargetId?.ToString() ?? "-1"}");
+            if (action is VoteToMoveToNextActAction move && run?.GetPlayer(move.OwnerId) is {} p &&
+                RoomBots.IsReady(p,move.CurrentActIndex)) TeamActed(p,"已准备进入下一幕");
+        }
+        void Resumed(Player p)=>TeamActed(p,"撤回了结束回合");
+        void Discard(PotionModel potion)=>TeamActed(potion.Owner,"丢弃药水 "+potion.Id.Entry);
+        void Use(PotionModel potion)
+        {
+            // The bottle is gone before the effect and any nested choice finish.
+            if (executor.CurrentlyRunningAction is UsePotionAction action && action.Player==potion.Owner)
+                action.AfterFinished+=done=>{
+                    if (done.Exception==null) TeamActed(action.Player,$"使用药水 {potion.Id.Entry} target={action.TargetId?.ToString() ?? "-1"}");
+                };
+        }
+        var players=run!.Players;
+        foreach (var player in players)
+        {
+            player.PotionDiscarded+=Discard;
+            player.UsedPotionRemoved+=Use;
+        }
+        flavor.MapPingReceived+=Ping;
+        rest.AfterPlayerOptionChosen+=Chosen;
+        events.PlayerVoteChanged+=Voted;
+        queue.ActionEnqueued+=RoomBots.Enqueued;
+        queue.ActionEnqueued+=CombatBots.Enqueued;
+        executor.AfterActionExecuted+=Executed;
+        combat.StateTracker.CombatStateChanged+=CombatBots.StateChanged;
+        combat.PlayerEndedTurn+=CombatBots.Ended;
+        combat.PlayerUnendedTurn+=Resumed;
+        return ()=>{
+            foreach (var player in players)
+            {
+                player.PotionDiscarded-=Discard;
+                player.UsedPotionRemoved-=Use;
+            }
+            flavor.MapPingReceived-=Ping;
+            rest.AfterPlayerOptionChosen-=Chosen;
+            events.PlayerVoteChanged-=Voted;
+            queue.ActionEnqueued-=RoomBots.Enqueued;
+            queue.ActionEnqueued-=CombatBots.Enqueued;
+            executor.AfterActionExecuted-=Executed;
+            combat.StateTracker.CombatStateChanged-=CombatBots.StateChanged;
+            combat.PlayerEndedTurn-=CombatBots.Ended;
+            combat.PlayerUnendedTurn-=Resumed;
+        };
+    }
+
     private static void Reset()
     {
+        unsubscribe?.Invoke();
+        unsubscribe=null;
         foreach (var seat in Seats.Values) seat.Cancel();
         Manual.Reset();
         ChoiceBots.Reset();
@@ -257,12 +357,11 @@ internal static partial class Crew
     public static void Metric(int slot,string kind,double seconds,string detail)
         => GD.Print("[SpireCrew] "+JsonSerializer.Serialize(new {slot,kind,seconds=Math.Round(seconds,3),detail}));
 
-    internal static int[]? ParseIndexes(string? text, int min, int max, int count)
+    internal static int[]? ParseIndexes(JsonElement action, int min, int max, int count)
     {
-        if (string.IsNullOrWhiteSpace(text)) return null;
         try
         {
-            int[]? picks = JsonSerializer.Deserialize<int[]>(text);
+            int[]? picks = action.Deserialize<int[]>();
             if (picks == null || picks.Length < min || picks.Length > max ||
                 picks.Any(i => i < 0 || i >= count) || picks.Distinct().Count() != picks.Length) return null;
             return picks;

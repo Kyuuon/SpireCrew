@@ -7,6 +7,7 @@ using MegaCrit.Sts2.Core.Models.Powers;
 using MegaCrit.Sts2.Core.Nodes.Multiplayer;
 using MegaCrit.Sts2.Core.Rewards;
 using MegaCrit.Sts2.Core.Entities.Cards;
+using MegaCrit.Sts2.Core.Entities.Players;
 using MegaCrit.Sts2.Core.Rooms;
 using MegaCrit.Sts2.Core.Nodes.Screens.TreasureRoomRelic;
 using MegaCrit.Sts2.Core.Saves;
@@ -41,12 +42,13 @@ using MegaCrit.Sts2.Core.TestSupport;
 
 namespace SpireCrew;
 
-// Only the combat suite can use a local model. UI and room checks use fixed answers.
+// Live runs use the external player. Other suites use deterministic peers or fixtures.
 internal static partial class Smoke
 {
     private static readonly bool ui = System.Environment.GetEnvironmentVariable("CREW_UI") == "1";
     private static readonly bool rooms = System.Environment.GetEnvironmentVariable("CREW_ROOMS") == "1";
-    public static bool Fixture => ui || rooms || control || QuickReloadTest.Enabled;
+    private static readonly bool liveRooms=rooms && System.Environment.GetEnvironmentVariable("CREW_LIVE")=="1";
+    public static bool Fixture => ui || rooms && !liveRooms || control || QuickReloadTest.Enabled;
     private static readonly Dictionary<string,string> Goals=[];
     private static readonly HashSet<string> Observed=[];
     private static int supportAttempt;
@@ -135,19 +137,67 @@ internal static partial class Smoke
     private static string FixtureSync(Observation request)
     {
         if (request.Kind=="chat") return ChatAnswer;
+        if (probe?.Invoke(request) is {} answer) return answer;
+        if (control && !rooms && request.Kind=="map" && request.Seat==1)
+            return """{"action":[],"next":"wait","waitMs":500}""";
+        if (request.Kind=="combat" && request.Options.Contains("已结束，可撤回") && supportAttempt<=0)
+        {
+            if (request.Seat==1 && supportAttempt==-1) supportAttempt=0;
+            return """{"action":{"plays":[]},"next":"keep"}""";
+        }
+        if (request.Kind=="combat" && request.Message!=null && ui)
+            return request.Message.Contains("先别打")
+                ? """{"action":{"plays":[]},"next":"pause","say":"好，等你。"}"""
+                : """{"action":{"plays":[]},"next":"end_turn"}""";
         if (invalidRemoval && request.Kind=="choice")
-            return """{"action":[999]}""";
+            return """{"action":[999],"next":"submit"}""";
         if (supportAttempt>0 && request.Kind=="combat" && request.Seat==1)
         {
-            if (supportAttempt++==1) return """{"action":{"plays":[[999,1]]}}""";
+            if (!request.Options.Contains("已结束，可撤回")) throw new Exception("Separate inference after undo");
+            if (supportAttempt++==1) return """{"action":{"undoEnd":true,"plays":[[999,1]]},"next":"end_turn","sayAfter":"不应发送"}""";
             var play=Regex.Match(request.Options,@"(?m)^(\d+) (?:STRIKE|DEFEND)\w*\+? cost=1 [^\n]*?targets=(-?\d+)");
             if (!play.Success) throw new Exception("Expected a playable starter after support");
-            return $"{{\"action\":{{\"plays\":[[{play.Groups[1].Value},{play.Groups[2].Value}]]}}}}";
+            return $"{{\"next\":\"end_turn\",\"action\":{{\"undoEnd\":true,\"plays\":[[{play.Groups[1].Value},{play.Groups[2].Value}]]}}}}";
+        }
+        if (request.Kind=="act")
+            return request.Message==null ? """{"next":"wait","action":[]}""" : """{"next":"submit","action":[0]}""";
+        if (request.Kind=="reward" && testGold && request.Options.Contains("GoldReward"))
+        {
+            goldRequests++;
+            return "{\"next\":\"wait\",\"action\":"+Button(request.Options,"GoldReward")+"}";
+        }
+        if (request.Kind=="shop" && request.Message!=null && askedAboutCart)
+        {
+            if (request.Next?.Contains("keep")!=true || !request.Options.Contains("待执行："))
+                throw new InvalidOperationException("Missing pending cart");
+            keptCart=true;
+            return """{"action":[],"next":"keep","say":"按刚才说的买。"}""";
         }
         if (request.Kind is "map" or "chest" or "event") sharedRequests++;
+        if (request.Kind=="map" && rooms && !control)
+            return """{"action":[],"next":"wait"}""";
+        if (waitCheck!=null && request.Kind=="chest" && request.Seat==1) return waitCheck(request);
+        if (watching==request.Kind && request.Seat==2)
+        {
+            if (request.Message?.EndsWith("看票")==true)
+                return """{"action":[],"next":"watch"}""";
+            if (request.Message!=null || !request.Next!.Contains("keep")) throw new Exception("Expected unattended vote update");
+            if (watched==0 && !request.Results.Any(line=>line.StartsWith("@1 ") && line.Contains(request.Kind=="event" ? "公共事件" : "宝箱投票")))
+                throw new Exception("Missing vote detail from seat 1");
+            watched++;
+            return """{"action":[],"next":"keep"}""";
+        }
+        if (rooms && !control && request.Kind is ("chest" or "event") && request.Message is {} message)
+        {
+            if (request.Next is not {} choices || !choices.Contains("keep") || !choices.Contains("submit"))
+                throw new InvalidOperationException("Cannot keep or change an existing vote");
+            int index=message.EndsWith("选1") ? 1 : 0;
+            return $"{{\"next\":\"submit\",\"action\":[{index}]}}";
+        }
         string prompt="\n"+request.Options;
         var action=FixtureAction(prompt);
-        if (control && request.Kind=="rest") return """{"action":[]}""";
+        if (control && request.Kind=="rest") action=Button(prompt,"跳过营火");
+        if (request.Kind=="reward" && action=="[]") action=Button(prompt,"放弃剩余奖励");
         if (rooms && !control)
         {
             int slot=request.Seat;
@@ -164,10 +214,22 @@ internal static partial class Smoke
                 Log($"persisted slot={slot} goal={goal} rest action={action}");
             }
         }
-        return "{\"action\":"+action+"}";
+        string next=request.Kind switch
+        {
+            "combat"=>"end_turn", "sphere"=>"observe",
+            _=>action=="[]" ? "skip" : "submit"
+        };
+        return "{\"next\":\""+next+"\",\"action\":"+action+"}";
     }
     private static readonly HashSet<int> CheckedGoals=[];
     private static readonly Dictionary<int,int> ShopSteps=[];
+    private static bool askedAboutCart,keptCart;
+    private static string Button(string prompt,string label)
+    {
+        var match=Regex.Match(prompt,@"(?m)^(\d+) "+label);
+        if (!match.Success) throw new Exception("Missing "+label);
+        return "["+match.Groups[1].Value+"]";
+    }
     private static string ShopAction(int slot,string prompt)
     {
         int step=ShopSteps[slot]=ShopSteps.GetValueOrDefault(slot)+1;
@@ -183,7 +245,7 @@ internal static partial class Smoke
             2 => Select(@"\d+金币 药水 ",1),
             3 => Select(@"\d+金币 卡牌 ",2),
             4 => Select(@"\d+金币 移除卡牌",1),
-            5 => "[]",
+            5 => Button(prompt,"离开商店"),
             _ => throw new InvalidOperationException("Shop did not exit")
         };
     }
@@ -211,11 +273,11 @@ internal static partial class Smoke
             "map" => "[0]",
             "chest" => $"[{slot - 1}]",
             "rest" => count > 1 ? "[1]" : "[0]",
-            "shop" => rooms ? ShopAction(slot,prompt) : "[]",
-            "reward" when prompt.Contains("当前不可选：PotionReward") =>
+            "shop" => rooms ? ShopAction(slot,prompt) : Button(prompt,"离开商店"),
+            "reward" when prompt.Contains("空药水栏=0") && prompt.Contains("PotionReward") =>
                 "["+Regex.Match(prompt,@"(?m)^(\d+) 丢弃栏位 0 ").Groups[1].Value+"]",
             "reward" => "[" + string.Join(',', Regex.Matches(prompt, @"(?m)^(\d+) (GoldReward|CardReward|PotionReward)\b")
-                .Select(match => match.Groups[1].Value)) + "]",
+                .Select(match => match.Groups[1].Value).Take(1)) + "]",
             "event" => count > 1 && Regex.IsMatch(prompt, @"CRYSTAL_SPHERE|JUNGLE_MAZE_ADVENTURE|REACH_DEEPER_[12]\b")
                 ? "[1]" : "[0]",
             "sphere" => count == 3 ? "[[2,3,2],[5,3,2],[8,3,2]]" :
@@ -272,10 +334,10 @@ internal static partial class Smoke
         if (!checkedPath)
         {
             var path = OS.GetUserDataDir().TrimEnd('/', '\\');
-            if (!path.Replace('\\', '/').EndsWith(QuickReloadTest.Enabled ? "/SpireCrew08PeerQuickSL" : "/SpireCrew08Sandbox", StringComparison.OrdinalIgnoreCase))
+            if (!path.Replace('\\', '/').EndsWith(QuickReloadTest.Enabled ? "/SpireCrew085PeerQuickSL" : "/SpireCrew085Sandbox", StringComparison.OrdinalIgnoreCase))
             {
                 stopped = true;
-                GD.Print("[CrewTest] Disabled outside SpireCrew08Sandbox");
+                GD.Print("[CrewTest] Disabled outside SpireCrew085Sandbox");
                 return;
             }
             checkedPath = true;
@@ -283,6 +345,12 @@ internal static partial class Smoke
             started = Time.GetTicksMsec();
             requested = int.TryParse(OS.GetEnvironment("CREW_BOTS"), out var count) ? count : 2;
             Log($"sandbox={path} bots={requested}");
+        }
+        // Interrupt between actual submissions, even if the first purchase settles in a single frame.
+        if (!askedAboutCart && ShopSteps.GetValueOrDefault(1)==3)
+        {
+            askedAboutCart=true;
+            TeamChat.Send("@1 还准备买什么？");
         }
         var now = Time.GetTicksMsec();
         if (now < next) return;
@@ -372,7 +440,8 @@ internal static partial class Smoke
                 finished++;
                 Log($"enemy transition #{finished} round={s.RoundNumber} elapsed={Time.GetTicksMsec() - turnAt}ms");
             };
-            if (control) Crew.Pause(1,true);
+            if (control || liveRooms) Crew.Pause(1,true);
+            if (liveRooms && requested==2) Crew.Pause(2,true);
             ready = true;
             Log("host ready");
             if (ui) checkingUi=CrewPanel.CheckInterface();
@@ -409,7 +478,7 @@ internal static partial class Smoke
             if (state.CurrentRoom is MapRoom && NMapScreen.Instance?.IsOpen == true && !startedRooms)
             {
                 startedRooms = true;
-                selecting = Rooms(run,state);
+                selecting = liveRooms ? LiveRooms(run,state) : Rooms(run,state);
             }
             if (startedRooms && selecting is { IsCompletedSuccessfully: true }) Quit(0,"PASS rooms");
             return;
@@ -430,9 +499,11 @@ internal static partial class Smoke
                     Crew.Rename(1,"路过的七海不想上班");
                     ChatAnswer="{}";
                     TeamChat.Send("@2 我先打左边");
+                    Crew.Tick(state);
                     if (Crew.Paused(2)) throw new Exception("plain speech changed pause");
                     ChatAnswer="""{"pause":true,"say":"好，等你。"}""";
                     TeamChat.Send("@2 你先别打，我看看牌");
+                    Crew.Tick(state);
                     if (!Crew.Paused(2) || Crew.Paused(1)) throw new Exception("targeted pause failed");
                     ChatAnswer="""{"pause":false}""";
                     TeamChat.Send($"@{Crew.Name(2)} 可以出手啦");
@@ -520,7 +591,261 @@ internal static partial class Smoke
         }
     }
 
-    private static int sharedRequests;
+    // Only slot 1 ever connects to Codex. Slot 2 can supply a message and
+    // change its vote while the human holds the ballot open.
+    private static async Task LiveRooms(RunManager run,RunState state)
+    {
+        var bot=state.GetPlayer(LocalPlayers.Id(1))!;
+        var seat=Crew.Get(1);
+        async Task Expect(Func<bool> condition,string label)
+        {
+            for (int i=0;i<410 && !condition();i++) await Task.Delay(100);
+            Check(condition(),label+" · "+Crew.Snapshot(1));
+        }
+        void Tell(string message)
+        {
+            Log("human "+message);
+            TeamChat.Send("@1 "+message);
+        }
+        var branch=state.Map.StartingMapPoint;
+        while (branch.Children.Count==1) branch=branch.Children.First();
+        await run.EnterMapCoordDebug(branch.coord,RoomType.Shop,showTransition:false);
+        run.MapSelectionSynchronizer.OnLocationChanged(state.MapLocation);
+        await Task.Delay(700);
+        bot.Gold=1000;
+        await PotionCmd.TryToProcure<FruitJuice>(bot);
+        foreach (var empty in bot.PotionSlots.Where(p=>p==null).ToArray()) await PotionCmd.TryToProcure<BlockPotion>(bot);
+        var routes=MapTravel.GetTravelablePointsFrom(state,branch).OrderBy(p=>p.coord.col).ToArray();
+        Check(routes.Length>1,"branch has two routes");
+        void Vote(MapPoint p)
+        {
+            var peer=state.GetPlayer(LocalPlayers.Id(2))!;
+            CombatBots.Submit(run.ActionQueueSynchronizer,new VoteForMapCoordAction(peer,state.MapLocation,
+                new MegaCrit.Sts2.Core.Multiplayer.Game.MapVote {coord=p.coord,mapGenerationCount=run.MapSelectionSynchronizer.MapGenerationCount}),peer.NetId);
+        }
+        var old=bot.Creature.MaxHp;
+        var gold=bot.Gold;
+        Check(!bot.HasOpenPotionSlots && bot.Potions.Any(p=>p is FruitJuice),"full belt with fruit juice");
+        Crew.Pause(1,false);
+        if (requested==2)
+        {
+            int before=bot.Deck.Cards.Count;
+            bool announced=false,early=false;
+            void Heard(ulong who,string text)
+            {
+                if (who!=bot.NetId || !text.Contains("到手")) return;
+                announced=true;
+                early=bot.Gold>=gold || bot.Deck.Cards.Count<=before;
+            }
+            TeamWire.Spoken+=Heard;
+            Tell("先留在商店，观察我和2号的地图操作。我先标点，你看到时说一下谁标了几行几列、什么房间，继续留在店里观察2号。等2号投票了才根据他的路线买一张喜欢的卡牌，买成功后说‘到手了’并告诉我他投的列号。买完留在店里等他说话，听到他说出发就直接离店。");
+            await Expect(()=>seat.Waiting is {Watch:true,Input.Kind:"shop"},"Codex watching routes inside shop");
+            Check(bot.Deck.Cards.Count==before && bot.Gold==gold,"shop held before vote");
+            var firstWatch=seat.Waiting!;
+            run.FlavorSynchronizer.SendMapPing(routes[^1].coord);
+            await Expect(()=>seat.Current?.Kind=="shop","map ping woke shopper without speech");
+            Check(System.Environment.TickCount64-firstWatch.Started<firstWatch.DurationMs &&
+                RoomBots.ConfirmedDestination(LocalContext.GetMe(state)!)==null,"ping was not counted as a vote or timeout");
+            await Expect(()=>seat.Waiting?.Watch==true && seat.Waiting!=firstWatch,"Codex continued watching after the ping");
+            Check(bot.Deck.Cards.Count==before && bot.Gold==gold,"no premature purchase on ping");
+            var watch=seat.Waiting!;
+            Vote(routes[0]);
+            await Expect(()=>seat.Current?.Kind=="shop","shop woke for peer vote");
+            Check(System.Environment.TickCount64-watch.Started<watch.DurationMs &&
+                RoomBots.ConfirmedDestination(state.GetPlayer(LocalPlayers.Id(2))!)==routes[0],"route woke shopper before timeout");
+            await Expect(()=>bot.Deck.Cards.Count==before+1 && seat.Waiting!=null,"bought a card then waited");
+            TeamWire.Spoken-=Heard;
+            Check(announced && !early,"success speech after native purchase");
+            await Task.Delay(800);
+            Check(seat.Current==null && seat.Waiting!=null,"no polling after purchase");
+            TeamWire.Send(LocalPlayers.Id(2),"出发，离开商店啦！");
+            await Expect(()=>seat.Current?.Kind=="shop","agent speech woke waiting shopper");
+        }
+        else
+        {
+            Tell("请你先喝掉果汁给自己加生命上限，然后买一瓶新药填满药水栏，买完就离开商店。这三个动作一起安排吧。");
+            await Expect(()=>bot.Gold<gold && bot.Creature.MaxHp>old && !bot.HasOpenPotionSlots &&
+                !bot.Potions.Any(p=>p is FruitJuice),"drank fruit juice and bought a replacement");
+        }
+        await Expect(()=>seat.Current?.Kind=="map" && !NMapScreen.Instance!.IsOpen,"agent planning route before host opens the map");
+        var map=NMapScreen.Instance!;
+        map.Open();
+        map.SetTravelEnabled(true);
+        Tell(requested==1
+            ? "先别投票，问问我想走哪条路，等我 1.5 秒。如果没等到我回复，你就自己挑一条喜欢的路线投票。"
+            : "先别投票，问问我想走哪条路，等我回答。");
+        var beforeReply=CrewPanel.Transcript;
+        await Expect(()=>seat.Waiting?.Input.Kind=="map" && RoomBots.ConfirmedDestination(bot)==null,"waited with no vote");
+        var transcript=CrewPanel.Transcript;
+        Check(transcript!=beforeReply && !string.IsNullOrWhiteSpace(transcript.Split('\n')[^1]),
+            "reply reached team chat · "+transcript.Split('\n')[^1]);
+        await Task.Delay(750);
+        Check(seat.Current==null && RoomBots.ConfirmedDestination(bot)==null,"idle without polling");
+        if (requested==2)
+        {
+            MapCoord? ping=null;
+            run.FlavorSynchronizer.MapPingReceived+=(sender,where)=>{ if (sender==bot) ping=where; };
+            Tell($"先在下一层第{routes[0].coord.col+1}列标点，然后投这列，保持观察2号票向。他改到第{routes[^1].coord.col+1}列时，你先喝果汁再跟他改票，等我发话。");
+            await Expect(()=>RoomBots.ConfirmedDestination(bot)==routes[0] && seat.Waiting!=null,"voted then watching");
+            Check(ping==routes[0].coord && seat.Waiting?.Watch==true,"marker sent and watch requested");
+            await Task.Delay(800);
+            Check(seat.Current==null && seat.Waiting!=null && bot.Creature.MaxHp==old,"own vote did not wake watch");
+            Vote(routes[^1]);
+            await Expect(()=>RoomBots.ConfirmedDestination(bot)==routes[^1] && bot.Creature.MaxHp>old,
+                "peer revote woke Codex without mention, juice and revote confirmed");
+        }
+        else
+        {
+            var waiting=seat.Waiting!;
+            Check(waiting.DurationMs==1500,"Codex selected a shorter 1500ms wait");
+            await Expect(()=>seat.Current?.Kind=="map","no reply woke the waiting player");
+            long elapsed=System.Environment.TickCount64-waiting.Started;
+            Check(elapsed>=1500 && elapsed<2300,$"fresh request after {elapsed}ms, before model response");
+            await Expect(()=>RoomBots.ConfirmedDestination(bot)!=null,"Codex chose its own route after timeout");
+            var other=routes.First(p=>p!=RoomBots.ConfirmedDestination(bot));
+            Tell($"我改主意了，麻烦改投第 {other.coord.col+1} 列。");
+            await Expect(()=>RoomBots.ConfirmedDestination(bot)==other,"revote confirmed");
+        }
+        Check(run.MapSelectionSynchronizer.GetVote(LocalContext.GetMe(state)!)==null,"host never voted");
+        Tell("请撤回这张票，回商店再买一张卡牌，买完离开。");
+        var deck=bot.Deck.Cards.Count;
+        await Expect(()=>bot.Deck.Cards.Count>deck,"returned to shop and bought a card");
+        Crew.Pause(1,true);
+        map.Close(false);
+        if (requested==2)
+        {
+            await RelicCmd.Obtain<MegaCrit.Sts2.Core.Models.Relics.MiniatureTent>(bot);
+            await run.EnterRoomDebug(RoomType.RestSite,showTransition:false);
+            run.MapSelectionSynchronizer.OnLocationChanged(state.MapLocation);
+            Crew.Pause(1,false);
+            Tell("先在营火休息回血，即使满血也选休息。做完留在这里等我的消息，先别做其他操作。");
+            var rest=run.RestSiteSynchronizer;
+            await Expect(()=>seat.Waiting?.Input.Kind=="rest" && rest.GetOptionsForPlayer(bot).Count>0 &&
+                rest.GetOptionsForPlayer(bot).All(o=>o.OptionId!="HEAL"),"Codex waited after actual HEAL with remaining options");
+            await Task.Delay(450);
+            Check(seat.Current==null && seat.Waiting?.Input.Kind=="rest","no automatic inference after tent rest");
+            Tell("继续。看看现在还能做什么，告诉我还可以做哪几项，然后点跳过营火。");
+            await Expect(()=>rest.GetOptionsForPlayer(bot).Count==0,"Codex skipped remaining campfire options after message");
+            Crew.Pause(1,true);
+        }
+        await run.EnterMapCoordDebug(routes[0].coord,RoomType.Monster,MapPointType.Monster,showTransition:false);
+        await Expect(()=>CombatBots.CurrentTurn(bot)!=null,"combat ready");
+        Crew.Pause(1,false);
+        if (requested==2)
+        {
+            int count=bot.Potions.Count();
+            Tell("丢弃一瓶药水，注意是丢弃，不要使用。操作成功后等我消息，先不打牌，也不要结束回合。");
+            await Expect(()=>bot.Potions.Count()==count-1 && seat.Waiting!=null,"discarded potion during combat and waited");
+        }
+        Tell("第一步只打一张能出的牌，打完先停下等我说继续，千万别结束回合。");
+        var turn=CombatBots.CurrentTurn(bot)!;
+        int prior=turn.Actions;
+        await Expect(()=>turn.Actions==prior+1 && seat.Waiting!=null,"one play then wait");
+        await Task.Delay(900);
+        Check(!turn.Finished && turn.Actions==prior+1 && seat.Current==null,"no implicit end or additional play");
+        Tell("继续。再打一张能出的牌，随后看一下最新局面再决定剩下的动作，最后结束本回合。");
+        await Expect(()=>turn.Actions>=prior+2 && seat.Current?.Kind=="combat","observed after second play");
+        await Expect(()=>turn.Finished,"explicit end turn");
+        if (requested==2)
+        {
+            int played=turn.Actions;
+            Tell("我们还没结束，请撤回结束，再打出一张牌，然后重新结束回合。这三件事一起安排。");
+            await PlayerCmd.GainEnergy(3,bot);
+            await Expect(()=>turn.Actions>played && turn.Finished,"undo, play and end confirmed");
+        }
+    }
+
+    // Keep a real, already-submitted vote open. No polling, fake clock or
+    // injected expiry signal: the seat must initiate each re-observation.
+    private static Func<Observation,string>? waitCheck;
+    private static async Task CheckWaitTiming(Player bot)
+    {
+        var seat=Crew.Get(1);
+        var defaults=Crew.Config(1);
+        var calls=new List<(Observation View,long At)>();
+        bool Expired(int i)=>calls[i].View.Results.Count(x=>x.Contains("主动等待已到期"))==1;
+        waitCheck=view=>
+        {
+            calls.Add((view,System.Environment.TickCount64));
+            return calls.Count switch {
+                1 => """{"action":[],"next":"wait"}""",
+                2 => """{"action":[0],"next":"watch","waitMs":600}""",
+                3 => """{"action":[],"next":"wait","waitMs":60000}""",
+                4 or 6 => """{"action":[],"next":"watch","waitMs":500}""",
+                _ => """{"action":[],"next":"keep"}"""
+            };
+        };
+        TeamChat.Send("@1 等一下");
+        async Task<PlayerSeat.Wait> Waiting(int call,int ms)
+        {
+            await Until(()=>calls.Count==call && seat.Waiting?.DurationMs==ms,$"wait {call} duration={ms}ms");
+            return seat.Waiting!;
+        }
+        async Task Expiry(int call,PlayerSeat.Wait wait)
+        {
+            await Until(()=>calls.Count==call+1,$"wake once after wait {call}");
+            var elapsed=calls[call].At-wait.Started;
+            Check(Expired(call) && elapsed>=wait.DurationMs && elapsed<wait.DurationMs+750,
+                $"wait {call} expired with current observation after {elapsed}ms");
+        }
+        var initial=await Waiting(1,5000);
+        Check(calls[0].View.Settings.MaxWaitMs==5000,"default wait limit in observation");
+        await Expiry(1,initial);
+        var shortWait=await Waiting(2,600);
+        Check(shortWait.Watch && RunManager.Instance.TreasureRoomRelicSynchronizer.GetPlayerVote(bot).index==0,
+            "short watch begins after native vote");
+        await Expiry(2,shortWait);
+        Check(calls[2].View.Results.Any(x=>x.Contains("已执行")),"fresh results after watch expiry");
+        var capped=await Waiting(3,5000);
+        await Task.Delay(300);
+        Crew.Save(1,defaults with {MaxWaitMs=1000});
+        Check(capped==seat.Waiting && capped.DurationMs==1000,"live setting limits the original wait without resetting it");
+        await Expiry(3,capped);
+        await Waiting(4,500);
+        Check(calls[3].View.Settings.MaxWaitMs==1000,"updated limit in observation");
+        TeamChat.Send("@1 提前回复");
+        await Until(()=>calls.Count==5 && seat.Waiting==null,"speech wakes early");
+        await Task.Delay(700);
+        Check(calls.Count==5 && !Expired(4) && calls[4].View.Message?.EndsWith("提前回复")==true,
+            "early reply retired old deadline");
+        TeamChat.Send("@1 再等等");
+        await Waiting(6,500);
+        TeamChat.Send("@1 /wait");
+        await Task.Delay(700);
+        Check(Crew.Paused(1) && seat.Waiting==null && calls.Count==6,"manual pause cancels expiry");
+        TeamChat.Send("@1 /go");
+        await Until(()=>calls.Count==7 && !Expired(6),"resume did not inherit expired timer");
+        Crew.Save(1,defaults);
+        waitCheck=null;
+    }
+
+    private static int sharedRequests,watched,goldRequests;
+    private static bool testGold;
+    private static string? watching;
+    private static async Task CheckVoteWatch(string kind,string change,Func<bool> changed)
+    {
+        if (requested>=2)
+        {
+            watching=kind;
+            watched=0;
+            TeamChat.Send("@2 看票");
+            await Until(()=>Crew.Get(2).Waiting?.Watch==true,kind+" watching");
+            await Task.Delay(250);
+            Check(watched==0,kind+" no new decision while unchanged");
+        }
+        TeamChat.Send("@1 "+change);
+        await Until(changed,kind+" vote changed on request");
+        if (requested>=2)
+        {
+            await Until(()=>watched==1,kind+" observer got actual vote change without mention");
+            TeamChat.Send("@2 看票");
+            await Until(()=>Crew.Get(2).Waiting?.Watch==true,kind+" waiting after vote");
+            TeamChat.Send("@2 /go");
+            await Until(()=>watched==2,kind+" /go reopened submitted vote");
+            watching=null;
+        }
+    }
+    private static Func<Observation,string?>? probe;
     private static bool startedRooms;
     private static async Task Rooms(RunManager run,RunState state)
     {
@@ -544,6 +869,9 @@ internal static partial class Smoke
         var sync=run.TreasureRoomRelicSynchronizer;
         var votes=bots.Select(p=>sync.GetPlayerVote(p).index).ToArray();
         Check(votes.Distinct().Count()==bots.Count&&!votes.Contains(null),"independent bot votes");
+        await CheckVoteWatch("chest","改选1",()=>sync.GetPlayerVote(bots[0]).index==1);
+        await CheckWaitTiming(bots[0]);
+        Check(sync.GetPlayerVote(bots[0]).index==0,"treasure vote restored");
         var chosen=choices.First(c=>!votes.Contains(c.Index)); chosen.ForceClick();
         var end=Time.GetTicksMsec()+12000;
         while(!chest.ProceedButton.IsEnabled && Time.GetTicksMsec()<end) await Task.Delay(80);
@@ -556,6 +884,20 @@ internal static partial class Smoke
         Check(NRestSiteRoom.Instance!.Characters.Count==state.Players.Count,"all rest characters");
         Check(CheckedGoals.Count==bots.Count,"isolated chest goals inform rest actions");
         Check(bots.All(p=>run.RestSiteSynchronizer.GetOptionsForPlayer(p).Count==0),"all agents rested");
+        Check(run.RestSiteSynchronizer.GetOptionsForPlayer(human).Count>0 && !NMapScreen.Instance!.IsOpen &&
+              bots.All(p=>Crew.Get(LocalPlayers.Slot(p.NetId)).Waiting?.Input.Kind=="map"),
+              "agents see routes while the human still has a rest choice");
+        if (bots.Count>=2)
+        {
+            int priorMessages=sharedRequests;
+            TeamWire.Send(bots[0].NetId,"我好了。");
+            await Until(()=>sharedRequests==priorMessages+bots.Count-1 &&
+                bots.All(p=>Crew.Get(LocalPlayers.Slot(p.NetId)).Waiting?.Input.Kind=="map"),"waiting peers heard the agent");
+            TeamWire.Send(bots[0].NetId,"@2 /wait");
+            await Task.Delay(350);
+            Check(sharedRequests==priorMessages+bots.Count-1 && !Crew.Paused(2) &&
+                Crew.Get(2).Team.Any(x=>x.Contains("@2 /wait")),"agent speech kept as context, no echo loop or control");
+        }
         foreach(var bot in bots)
         {
             bot.Gold=1000;
@@ -566,32 +908,118 @@ internal static partial class Smoke
         var oldDeck=bots.Select(p=>p.Deck.Cards.Count).ToArray();
         var price=bots.Select(p=>p.Gold).ToArray();
         Log("entering shop");
+        var shopping=new List<Observation>();
+        var maps=run.MapSelectionSynchronizer;
+        probe=view=>{
+            if (view.Kind!="shop" || view.Seat!=1) return null;
+            shopping.Add(view);
+            if (shopping.Count==1) return """{"action":[],"next":"wait"}""";
+            return RoomBots.ConfirmedDestination(human)==null ? """{"action":[],"next":"watch"}""" : null;
+        };
         await run.EnterRoomDebug(RoomType.Shop,showTransition:false);
+        await Until(()=>Crew.Get(1).Waiting?.Input.Kind=="shop","shopper waiting inside merchant");
+        maps.OnLocationChanged(state.MapLocation);
+        var dest=MapTravel.GetTravelablePointsFrom(state,state.CurrentMapPoint!).First();
+        string ping=$"创建者 · 地图标点 {dest.coord.row}行{dest.coord.col+1}列 {dest.PointType}";
+        run.FlavorSynchronizer.SendMapPing(dest.coord);
+        await Task.Delay(400);
+        Check(shopping.Count==1 && Crew.Get(1).Results.Contains(ping),"wait retained the actual ping without waking");
+        TeamChat.Send("@1 开始观察");
+        await Until(()=>Crew.Get(1).Waiting?.Watch==true,"shopper watching");
+        Check(shopping[^1].Results.Count(x=>x==ping)==1,"ping seen once on next observation");
+        await Task.Delay(300);
+        int beforePing=shopping.Count;
+        run.FlavorSynchronizer.SendMapPing(dest.coord);
+        await Until(()=>shopping.Count>beforePing && Crew.Get(1).Waiting?.Watch==true,"map ping woke shopper");
+        Check(shopping[^1].Message==null && shopping[^1].Results.Count(x=>x==ping)==1 &&
+            RoomBots.ConfirmedDestination(human)==null,"actual sender, coordinate and type, no invented vote");
+        await Task.Delay(300);
+        Check(shopping.Count==beforePing+1,"stationary shop did not repeatedly wake for the ping");
+        maps.OnLocalPlayerVotedFor(dest.coord);
+        await Until(()=>RoomBots.ConfirmedDestination(human)==dest,"human vote while agent still in shop");
+        await Until(()=>shopping.Count>beforePing+1,"native vote woke shopper");
+        var fresh=shopping[beforePing+1];
+        Check(fresh.Message==null && fresh.Results.Count(x=>x.StartsWith("创建者 · 地图投票"))==1 &&
+            !fresh.Results.Contains(ping) && System.Text.Json.JsonSerializer.SerializeToElement(fresh.State).TryGetProperty("votes",out var mapVotes) &&
+            mapVotes.EnumerateArray().Any(v=>v.GetProperty("col").GetInt32()==dest.coord.col+1 && v.GetProperty("type").GetString()==dest.PointType.ToString()),
+            "confirmed map vote woke the shopper with current route");
+        probe=null;
         end=Time.GetTicksMsec()+10000;
         while(ShopSteps.Values.Count(i=>i==5)!=bots.Count && Time.GetTicksMsec()<end) await Task.Delay(80);
         await Task.Delay(250);
+        Check(keptCart,"model kept pending purchases while replying");
         Check(bots.Select((p,i)=>p.Gold<price[i]).All(ok=>ok),"purchases");
         Check(bots.Select((p,i)=>!p.HasOpenPotionSlots && p.PotionSlots[0]!=oldPotion[i]).All(ok=>ok),"shop discard and replace");
         Check(ShopSteps.Values.Count(i=>i==5)==bots.Count && bots.Select((p,i)=>p.Deck.Cards.Count==oldDeck[i]+1 &&
             run.MerchantSynchronizer.GetInventoryFor(p).CardRemovalEntry!.Used).All(ok=>ok),
             "shop reopens after purchase, batches two cards, removes exactly one, exits explicitly");
         Log("leaving shop");
+        maps.OnLocationChanged(state.MapLocation);
+        foreach (var bot in bots.Take(2)) await RelicCmd.Obtain<MegaCrit.Sts2.Core.Models.Relics.MiniatureTent>(bot);
+        int batched=0,upgrades=bots.Count>1 ? bots[1].Deck.Cards.Count(c=>c.IsUpgraded) : 0;
+        var camp=new List<Observation>();
+        probe=view=>{
+            if (view.Kind!="rest") return null;
+            if (view.Seat==2)
+            {
+                if (++batched==1) return "{\"next\":\"wait\",\"action\":["+
+                    Button(view.Options,"HEAL ").Trim('[',']')+","+Button(view.Options,"SMITH ").Trim('[',']')+"]}";
+                return "{\"next\":\"submit\",\"action\":"+Button(view.Options,"跳过营火")+"}";
+            }
+            if (view.Seat!=1) return null;
+            camp.Add(view);
+            if (camp.Count==1) return "{\"next\":\"wait\",\"action\":"+Button(view.Options,"HEAL ")+"}";
+            if (view.Message==null) return """{"action":[],"next":"wait"}""";
+            return "{\"next\":\"submit\",\"action\":"+Button(view.Options,"跳过营火")+"}";
+        };
         await run.EnterRoomDebug(RoomType.RestSite,showTransition:false);
         Check(state.CurrentRoom is RestSiteRoom,"no exit deadlock");
-        await Task.Delay(1400);
+        await Until(()=>Crew.Get(1).Waiting?.Input.Kind=="rest","campfire still open after heal");
+        await Task.Delay(350);
+        int remaining=run.RestSiteSynchronizer.GetOptionsForPlayer(bots[0]).Count;
+        bool stillWaiting=camp.Count==1 && remaining>0;
+        Log($"probe tent decisions={camp.Count} remaining={remaining} preservedWait={stillWaiting}");
+        TeamChat.Send("@1 继续");
+        await Until(()=>run.RestSiteSynchronizer.GetOptionsForPlayer(bots[0]).Count==0,"campfire release on message");
+        if (bots.Count>1)
+        {
+            await Until(()=>Crew.Get(2).Waiting?.Input.Kind=="rest","wait after reindexed batch");
+            Check(batched==1 && bots[1].Deck.Cards.Count(c=>c.IsUpgraded)==upgrades+1 &&
+                run.RestSiteSynchronizer.GetOptionsForPlayer(bots[1]).All(o=>o.OptionId is not ("HEAL" or "SMITH")),
+                "HEAL then SMITH used original actions despite new indexes, one campfire plan");
+            TeamChat.Send("@2 继续");
+            await Until(()=>run.RestSiteSynchronizer.GetOptionsForPlayer(bots[1]).Count==0,"campfire after batch");
+        }
+        probe=null;
+        foreach (var bot in bots.Take(2))
+            await RelicCmd.Remove(bot.Relics.OfType<MegaCrit.Sts2.Core.Models.Relics.MiniatureTent>().Single());
+        Check(stillWaiting && camp.Count==2 && !camp[1].Options.Contains("HEAL ") && camp[1].Options.Contains("SMITH ") &&
+            camp[1].Results.Any(x=>x.Contains("HEAL")),"wait survived reduced campfire menu, fresh options on wake");
+        await Task.Delay(1000);
         var botGold=bots.Select(p=>p.Gold).ToArray();
         var botDeck=bots.Select(p=>p.Deck.Cards.Count).ToArray();
         Log("entering rewards");
         oldPotion=bots.Select(p=>p.PotionSlots[0]).ToArray();
-        await Task.WhenAll(bots.Select(p=>RewardsCmd.OfferCustom(p,[new GoldReward(7,p),new CardReward(CardCreationOptions.ForRoom(p,RoomType.Monster),3,p),
+        testGold=true;
+        var claim=Task.WhenAll(bots.Select(p=>RewardsCmd.OfferCustom(p,[new GoldReward(7,p),new CardReward(CardCreationOptions.ForRoom(p,RoomType.Monster),3,p),
             new PotionReward(ModelDb.Potion<StrengthPotion>().ToMutable(),p)])));
+        await Until(()=>bots.Select((p,i)=>p.Gold==botGold[i]+7 && Crew.Get(LocalPlayers.Slot(p.NetId)).Waiting!=null).All(x=>x),
+            "gold confirmed before wait");
+        await Task.Delay(350);
+        Check(goldRequests==bots.Count && !claim.IsCompleted,"one decision per seat, rewards still open");
+        testGold=false;
+        TeamChat.Send("继续领奖");
+        await claim;
         Check(bots.Select((p,i)=>p.PotionSlots[0] is StrengthPotion && p.PotionSlots[0]!=oldPotion[i]).All(ok=>ok),"reward discard and replace");
         Check(bots.Select((p,i)=>p.Gold>=botGold[i]+7 && p.Deck.Cards.Count>botDeck[i]).All(v=>v),"card and gold rewards");
         Log("entering shared event");
         await run.EnterRoomDebug(RoomType.Event,model:ModelDb.Event<JungleMazeAdventure>(),showTransition:false);
         await Task.Delay(1200);
         var ev=run.EventSynchronizer;
-        Check(bots.All(p=>ev.GetPlayerVote(p).HasValue),"shared event agent votes");
+        Check(bots.All(p=>ev.GetPlayerVote(p)==1),"shared event agent votes");
+        await CheckVoteWatch("event","改选0",()=>ev.GetPlayerVote(bots[0])==0);
+        TeamChat.Send("@1 改选1");
+        await Until(()=>ev.GetPlayerVote(bots[0])==1,"shared event vote restored");
         ev.ChooseLocalOption(1);
         await Task.Delay(2800);
         Check(ev.Events.All(e=>e.IsFinished),"shared event all finish");
@@ -613,6 +1041,21 @@ internal static partial class Smoke
         Check(RoomBots.Majority([(2,false),(1,true),(2,false)])==2 &&
               RoomBots.Majority([(2,false),(1,true)])==1 &&
               RoomBots.Majority([(1,true),(-1,false)])==-1,"plurality, tie and missing human vote");
+        // Inject the same native readiness signal produced by the terminal reward
+        // button, withholding one peer so this fixture doesn't change acts.
+        if (bots.Count>1)
+        {
+            var syncAct=run.ActChangeSynchronizer;
+            syncAct.SetLocalPlayerReady();
+            var ready=HarmonyLib.Traverse.Create(syncAct).Field<List<bool>>("_readyPlayers").Value;
+            await Until(()=>bots.All(p=>Crew.Get(LocalPlayers.Slot(p.NetId)).Waiting?.Input.Kind=="act"),"act readiness waits for model");
+            Check(bots.All(p=>!ready[state.GetPlayerSlotIndex(p)]),"human readiness cannot commit other seats");
+            TeamChat.Send("@1 准备");
+            await Until(()=>ready[state.GetPlayerSlotIndex(bots[0])],"explicit act readiness accepted");
+            Check(!ready[state.GetPlayerSlotIndex(bots[1])],"other seat still waiting");
+            // The fixture changes rooms instead of completing the act.
+            ready[state.GetPlayerSlotIndex(human)]=ready[state.GetPlayerSlotIndex(bots[0])]=false;
+        }
         foreach (var bot in bots)
         {
             int slot=LocalPlayers.Slot(bot.NetId);

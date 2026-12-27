@@ -1,16 +1,22 @@
-using System.Text.Json;
-
 namespace SpireCrew;
 
 internal static partial class Crew
 {
-    // Only humans can address a seat. A model's public reply never starts
-    // another request, even when it contains a mention or a slash command.
+    // Only humans can address or control seats. Agent speech can satisfy an explicit wait.
     internal static void Hear(ulong sender,string text,bool commandsOnly=false)
     {
-        if (text.Length==0 || LocalPlayers.IsSeat(sender) || QuickReload.Loading ||
+        if (text.Length==0 || QuickReload.Loading ||
             LocalPlayers.Service is not {} service) return;
         bool local=sender==service.NetId;
+        // Never interpret a command or a mention from another Agent.
+        if (LocalPlayers.IsSeat(sender))
+        {
+            if (LocalPlayers.HasLocal)
+                for (int i=1;i<=LocalPlayers.Count;i++)
+                    if (LocalPlayers.Owns(i) && LocalPlayers.Id(i)!=sender && Config(i).HearTeam)
+                        Get(i).Team.Add($"{Name(LocalPlayers.Slot(sender))} · {text}");
+            return;
+        }
         int target=0;
         if (text[0] is '@' or '＠')
         {
@@ -54,14 +60,26 @@ internal static partial class Crew
         {
             if (!LocalPlayers.Owns(i) || target!=0 && i!=target || !local && !Config(i).HearTeam) continue;
             var seat=Get(i);
-            if (!local && (target==0 || seat.Chat!=null || Environment.TickCount64<seat.NextMention))
+            if (Manual.Slot==i || SeatControl.Driver(i)!=0) continue;
+            seat.AgentWakeFor=null;
+            bool authorized=local || SeatControl.CanControl(i,sender);
+            if (!local && (target==0 || !authorized && (run==null || seat.Paused) &&
+                (seat.Chat!=null || Environment.TickCount64<seat.NextMention)))
             {
                 seat.Team.Add($"{speaker} · {text}");
+                seat.Waiting=null; // a shared human message can wake a submitted input without spending an Agent reply
                 continue;
             }
-            if (Manual.Slot==i || SeatControl.Driver(i)!=0) continue;
             if (!local) seat.NextMention=Environment.TickCount64+2000;
-            _=Chat(i,seat,text,sender,speaker);
+            if (run!=null && !seat.Paused)
+            {
+                // Advice can prompt the player to act. It never grants control.
+                seat.Sender=authorized && (seat.Direct.Count==0 || seat.Sender==sender) ? sender : 0;
+                seat.Direct.Add($"{speaker ?? "创建者"} · {text}");
+                seat.Wake();
+                seat.StopDecision();
+            }
+            else _=Chat(i,seat,text,sender,speaker);
         }
     }
 
@@ -71,10 +89,15 @@ internal static partial class Crew
         var a=Get(slot);
         a.Chat?.Cancel();
         a.Paused=pause;
+        var input=a.Review;
+        a.ReleaseInput();
+        a.Review=input;
+        a.AgentWakeFor=null;
         if (pause) a.StopDecision();
         if (!pause) a.Ready();
     }
 
+    // Lobby, paused seats and phases without an open game input.
     private static async Task Chat(int slot,PlayerSeat a,string text,ulong sender,string? speaker)
     {
         a.Chat?.Cancel();
@@ -84,20 +107,17 @@ internal static partial class Crew
         {
             var player=run?.GetPlayer(a.Id);
             var turn=CombatBots.CurrentTurn(player);
-            var actions=turn?.Actions;
-            var hand=turn?.Options();
+            bool control=speaker==null || SeatControl.CanControl(slot,sender);
             string state=player==null ? LocalPlayers.Character(slot) : CombatBots.Describe(player);
-            var reply=await Exchange(slot,a,"chat",$"paused={a.Paused} turn={turn?.Reply() ?? "none"} {state}",text,cts.Token,speaker);
+            var reply=await Exchange(slot,a,"chat",$"No live game action in this request. canPause={control} paused={a.Paused} turn={turn?.Reply() ?? "none"} {state}",text,cts.Token,speaker);
             if (reply==null || cts.IsCancellationRequested) return;
-            if (speaker!=null && !SeatControl.CanControl(slot,sender)) return;
-            if (reply.Pause is bool pause)
+            if (reply.Pause is bool pause && control && (speaker==null || SeatControl.CanControl(slot,sender)))
             {
                 a.Chat=null;
                 if (run==null) Pause(slot,pause);
                 else SeatControl.Pause(slot,pause);
             }
-            if (!a.Paused && turn!=null && turn==CombatBots.CurrentTurn(player) && turn.Actions==actions && hand!=null && reply.Action.ValueKind==JsonValueKind.Object)
-                turn.ReplacePlan(hand,reply.Action.GetRawText());
+            Speak(a,reply.Say);
         }
         catch (OperationCanceledException) when (cts.IsCancellationRequested) {}
         catch (Exception ex) { SpireCrewMod.Warn("对话",ex); }

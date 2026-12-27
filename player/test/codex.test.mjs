@@ -193,3 +193,20 @@ test('the current turn gets its own output schema on a persistent thread', async
   }
   assert.equal(calls('thread/start').length, 1)
 })
+
+test('only omit unchanged loadout and routes on the same live thread', async t => {
+  const { player, calls, finish, event } = mock(t)
+  const reference = { loadout: 'deck1', routes:'map1' }
+  async function send(turn, thread, data, expected) {
+    const work = player.play({...seat,reference:data})
+    await setImmediate()
+    assert.equal(calls('turn/start').at(-1).params.input[0].text, expected)
+    finish(thread,turn,'done')
+    await work
+  }
+  await send('t1','s1',reference,'loadout=deck1\nroutes=map1\nfirst')
+  await send('t2','s1',reference,'first')
+  await send('t3','s1',{...reference,loadout:'deck2'},'loadout=deck2\nfirst')
+  event('thread/closed',{threadId:'s1'})
+  await send('t4','s2',reference,'loadout=deck1\nroutes=map1\nfirst')
+})

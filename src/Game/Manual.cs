@@ -94,6 +94,7 @@ internal static class Manual
             var seat=Crew.Get(slot);
             seat.Chat?.Cancel();
             seat.StopDecision();
+            seat.ReleaseInput();
             seat.Ready();
             Crew.Record(slot,"真人已接管");
         }

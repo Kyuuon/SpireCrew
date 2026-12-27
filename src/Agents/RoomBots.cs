@@ -8,6 +8,8 @@ using MegaCrit.Sts2.Core.Combat;
 using MegaCrit.Sts2.Core.Entities.Actions;
 using MegaCrit.Sts2.Core.Entities.Merchant;
 using MegaCrit.Sts2.Core.Entities.Players;
+using MegaCrit.Sts2.Core.Entities.Potions;
+using MegaCrit.Sts2.Core.Entities.Cards;
 using MegaCrit.Sts2.Core.Events;
 using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent;
 using MegaCrit.Sts2.Core.Events.Custom.CrystalSphereEvent.CrystalSphereItems;
@@ -19,6 +21,7 @@ using MegaCrit.Sts2.Core.Models;
 using MegaCrit.Sts2.Core.Models.Cards;
 using MegaCrit.Sts2.Core.Multiplayer.Game;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Game;
+using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Flavor;
 using MegaCrit.Sts2.Core.Multiplayer.Messages.Game.Sync;
 using MegaCrit.Sts2.Core.Nodes.Screens.Map;
 using MegaCrit.Sts2.Core.Rewards;
@@ -35,8 +38,6 @@ internal static class RoomBots
     private static RunManager Game => RunManager.Instance;
     private static RunLocation Location => Game.RunLocationTargetedBuffer.CurrentLocation;
     private static readonly Dictionary<Player, Seat> Seats = new();
-    private static AbstractRoom? nextActFrom;
-    private static ActionQueueSet? queue;
 
     // GetVote/GetPlayerVote include the local click prediction. Only follow
     // votes already applied by the native action queue, including an explicit skip.
@@ -45,6 +46,25 @@ internal static class RoomBots
     private static readonly AccessTools.FieldRef<TreasureRoomRelicSynchronizer,List<TreasureRoomRelicSynchronizer.PlayerVote>> RelicVotes =
         AccessTools.FieldRefAccess<TreasureRoomRelicSynchronizer,List<TreasureRoomRelicSynchronizer.PlayerVote>>("_votes");
 
+    private static readonly AccessTools.FieldRef<MapSelectionSynchronizer,bool> MapClosed=
+        AccessTools.FieldRefAccess<MapSelectionSynchronizer,bool>("_votingClosed");
+    private static readonly AccessTools.FieldRef<EventSynchronizer,uint> EventPage=
+        AccessTools.FieldRefAccess<EventSynchronizer,uint>("_pageIndex");
+    private static readonly AccessTools.FieldRef<TreasureRoomRelicSynchronizer,int> ChestRound=
+        AccessTools.FieldRefAccess<TreasureRoomRelicSynchronizer,int>("_currentRound");
+    private static readonly AccessTools.FieldRef<ActChangeSynchronizer,List<bool>> ActReady=
+        AccessTools.FieldRefAccess<ActChangeSynchronizer,List<bool>>("_readyPlayers");
+
+    // The last ready action clears the list synchronously, before the room changes.
+    private static readonly AccessTools.FieldRef<ActChangeSynchronizer,int> TransitionFrom=
+        AccessTools.FieldRefAccess<ActChangeSynchronizer,int>("_lastTransitioningActIndex");
+
+    internal static bool IsReady(Player player,int act)
+    {
+        var sync=Game.ActChangeSynchronizer;
+        return TransitionFrom(sync)==act || ActReady(sync)[player.RunState.GetPlayerSlotIndex(player)];
+    }
+
     internal static MapPoint? ConfirmedDestination(Player player)
     {
         var sync = Game.MapSelectionSynchronizer;
@@ -52,6 +72,43 @@ internal static class RoomBots
         int slot = player.RunState.GetPlayerSlotIndex(player);
         return (uint)slot < votes.Count && votes[slot] is { } vote && vote.mapGenerationCount == sync.MapGenerationCount
             ? player.RunState.Map.GetPoint(vote.coord) : null;
+    }
+
+    // Compare confirmed votes, not UI predictions. A duplicate vote is not a change.
+    [HarmonyPrefix,HarmonyPatch(typeof(MapSelectionSynchronizer),nameof(MapSelectionSynchronizer.PlayerVotedForMapCoord))]
+    private static void BeforeMap(Player player,out MapPoint? __state)=>__state=ConfirmedDestination(player);
+
+    [HarmonyPostfix,HarmonyPatch(typeof(MapSelectionSynchronizer),nameof(MapSelectionSynchronizer.PlayerVotedForMapCoord))]
+    private static void Voted(Player player,MapVote? destination,MapPoint? __state)
+    {
+        var actual=ConfirmedDestination(player);
+        if (actual!=__state) Crew.TeamActed(player,actual==null ? "地图撤票" :
+            $"地图投票 {actual.coord.row}行{actual.coord.col+1}列 {actual.PointType}");
+        if (!LocalPlayers.IsSeat(player.NetId)) return;
+        int slot=LocalPlayers.Slot(player.NetId);
+        if (destination.HasValue ? actual?.coord.Equals(destination.Value.coord)!=true : actual!=null) return;
+        string message=actual==null ? "地图已撤票" : $"地图投票 · 第 {actual.coord.col+1} 列";
+        Crew.Record(slot,message);
+        Crew.Status(slot,message);
+    }
+
+    private static int RelicVote(TreasureRoomRelicSynchronizer sync,Player player)
+    {
+        var votes=RelicVotes(sync);
+        int i=player.RunState.GetPlayerSlotIndex(player);
+        return (uint)i<votes.Count && votes[i].voteReceived ? votes[i].index ?? -1 : -2;
+    }
+
+    [HarmonyPrefix,HarmonyPatch(typeof(TreasureRoomRelicSynchronizer),"OnPicked")]
+    private static void BeforeChest(TreasureRoomRelicSynchronizer __instance,Player player,out int __state)=>
+        __state=RelicVote(__instance,player);
+
+    [HarmonyPostfix,HarmonyPatch(typeof(TreasureRoomRelicSynchronizer),"OnPicked")]
+    private static void AfterChest(TreasureRoomRelicSynchronizer __instance,Player player,int __state)
+    {
+        int vote=RelicVote(__instance,player);
+        if (vote!=__state && vote!=-2)
+            Crew.TeamActed(player,vote<0 ? "宝箱放弃" : $"宝箱投票 遗物 {vote}");
     }
 
     internal static int Majority(IEnumerable<(int Index,bool Owner)> votes)
@@ -79,10 +136,7 @@ internal static class RoomBots
 
     public static void Reset()
     {
-        if (queue != null) queue.ActionEnqueued -= Enqueued;
-        queue = null;
         Seats.Clear();
-        nextActFrom = null;
         RoomControl.Reset();
     }
 
@@ -147,23 +201,17 @@ internal static class RoomBots
                 LocalPlayers.SendAs(player.NetId, new RestSiteSkippedMessage { Location = Location });
     }
 
-    private static void Enqueued(GameAction action)
+    internal static void Enqueued(GameAction action)
     {
-        if (action is not (DiscardPotionGameAction or VoteForMapCoordAction or VoteToMoveToNextActAction or PickRelicAction)
+        if (action is not (DiscardPotionGameAction { WasEnqueuedInCombat:false } or UsePotionAction { WasEnqueuedInCombat:false } or VoteForMapCoordAction or VoteToMoveToNextActAction or PickRelicAction)
             || Game.DebugOnlyGetState()?.GetPlayer(action.OwnerId) is not {} player || !LocalPlayers.IsSeat(player.NetId)) return;
         var seat = For(player);
-        if (action is DiscardPotionGameAction) seat.DiscardAction = action;
+        if (action is DiscardPotionGameAction or UsePotionAction) seat.BottleAction = action;
         else seat.Movement = action;
     }
 
     public static void Tick(Player player)
     {
-        if (queue != Game.ActionQueueSet)
-        {
-            if (queue != null) queue.ActionEnqueued -= Enqueued;
-            queue = Game.ActionQueueSet;
-            queue.ActionEnqueued += Enqueued;
-        }
         if (!Ours(player)) return;
         var seat = For(player);
         if (Manual.Controls(player.NetId))
@@ -237,14 +285,6 @@ internal static class RoomBots
         }
     }
 
-    [HarmonyPrefix, HarmonyPatch(typeof(ActChangeSynchronizer), nameof(ActChangeSynchronizer.OnPlayerReady))]
-    private static void LeavingAct(Player player, int actIndex)
-    {
-        if (LocalPlayers.IsSeat(player.NetId) && actIndex == player.RunState.CurrentActIndex) For(player).Visit.LeftAct = true;
-        if (LocalPlayers.Count > 0 && !LocalPlayers.IsSeat(player.NetId) && actIndex == player.RunState.CurrentActIndex)
-            nextActFrom = player.RunState.CurrentRoom;
-    }
-
     // Remote peers never open the sphere UI. Keep the game's grid and reveal
     // logic, then report the actual rewards as the remote participant.
     [HarmonyPostfix, HarmonyPatch(typeof(CrystalSphereMinigame), nameof(CrystalSphereMinigame.PlayMinigame))]
@@ -287,19 +327,14 @@ internal static class RoomBots
         public readonly RewardsSet Set = set;
         public readonly Task Done = done;
         public Task? Taking;
-        public Queue<Reward>? Picks;
-        public Menu<Reward>? Menu;
+        public Screen Screen=new("reward");
     }
-
-    private sealed record Drop(int Slot, PotionModel Potion);
-    private sealed record Menu<T>(T[] Items, Drop[] Drops, string Unavailable);
-    private sealed record Listing(MerchantEntry Entry, uint Id, int Cost, string Label);
 
     private sealed class Divination
     {
         public readonly CrystalSphereMinigame Game;
         public readonly CrystalSphereRewardsMessage Report = new() { Location = Location };
-        public Queue<int[]> Clicks = new();
+        public Crew.Batch<int[]>? Plan;
         private readonly HashSet<CrystalSphereItem> revealed = new();
 
         public Divination(CrystalSphereMinigame game)
@@ -346,119 +381,217 @@ internal static class RoomBots
 
     private sealed class Visit(AbstractRoom? room)
     {
-        public readonly AbstractRoom? Room = room;
-        public bool Opened, LeftShop, LeftAct;
+        public readonly AbstractRoom? Room=room;
+        public bool Opened, LeftShop;
         public RewardsSet? Terminal;
-        public object[]? Choices;
-        public Menu<Listing>? Menu;
-        public Queue<Listing>? Cart;
-        public Listing? Buying;
+        public Screen? Screen;
+    }
+
+    // Bind an index to the object offered in that observation, not the next
+    // object occupying the same slot. Only Press enters the native game.
+    private sealed record Button(string Label,Action Press,Func<bool>? Valid=null,Func<bool>? Confirmed=null,
+        bool EndsBatch=false,bool Ping=false);
+    private sealed record Menu(string Caption,IEnumerable<Button> Buttons,string? Routes=null);
+    private sealed class Screen(string kind,int page=0)
+    {
+        public readonly string Kind=kind;
+        public readonly int Page=page;
+        public Button[]? Buttons;
+        public string? Routes;
+        public Crew.Batch<Button>? Plan;
+        public Button? Sent;
     }
 
     private sealed class Seat(Player player)
     {
-        public readonly int Slot = LocalPlayers.Slot(player.NetId);
-        public readonly Stack<Offer> Rewards = new();
+        public readonly int Slot=LocalPlayers.Slot(player.NetId);
+        public readonly Stack<Offer> Rewards=new();
         public Task? Effect;
-        public GameAction? DiscardAction;
-        public GameAction? Movement;
+        public GameAction? BottleAction,Movement;
         public Divination? Sphere;
-        private Visit visit = new(null);
-        private Drop? discarding;
-
+        private Visit visit=new(null);
+        private ulong pingAt;
         public Visit Visit
         {
             get
             {
-                if (!ReferenceEquals(visit.Room, player.RunState.CurrentRoom)) visit = new(player.RunState.CurrentRoom);
+                if (!ReferenceEquals(visit.Room,player.RunState.CurrentRoom))
+                {
+                    Close(visit.Screen);
+                    visit=new(player.RunState.CurrentRoom);
+                }
                 return visit;
             }
         }
 
         public void ClearPlan()
         {
-            visit.Menu = null;
-            visit.Choices = null;
-            visit.Cart = null;
-            Sphere?.Clicks.Clear();
+            Close(visit.Screen);
+            visit.Screen=null;
+            if (Sphere!=null) Sphere.Plan=null;
             foreach (var offer in Rewards)
             {
-                offer.Picks = null;
-                offer.Menu = null;
+                Close(offer.Screen);
+                offer.Screen=new("reward");
             }
         }
 
+        // A nested native choice or reward gets its own input. Its parent
+        // cannot continue the batch until the native effect has returned.
         public void Step()
         {
-            var room = Visit.Room;
-            if (discarding is {} drop)
-            {
-                // An echo only confirms queuing. Wait until the original action
-                // finishes before offering a potion in the newly empty slot.
-                if (DiscardAction is { State: not (GameActionState.Finished or GameActionState.Canceled) }) return;
-                discarding = null;
-                if (player.PotionSlots.Contains(drop.Potion))
-                {
-                    Crew.Fail(Slot, "未确认药水丢弃");
-                    return;
-                }
-                Crew.Record(Slot, $"已丢弃药水 {drop.Potion.Id.Entry}（栏位 {drop.Slot}）");
-            }
-            if (TakeRewards() || Effect is { IsCompleted: false } || ChoiceBots.Busy(player)) return;
-            if (Game.IsChangingRooms || Game.IsCleaningUp ||
-                room is CombatRoom && CombatManager.Instance.IsInProgress) return;
-            if (Sphere != null) { RevealSphere(Sphere); return; }
-            if (room != null && ReferenceEquals(nextActFrom, room))
-            {
-                if (!visit.LeftAct)
-                {
-                    Enqueue(new VoteToMoveToNextActAction(player, player.RunState.CurrentActIndex));
-                }
-                return;
-            }
+            var room=Visit.Room;
+            if (BottleAction is { State:not (GameActionState.Finished or GameActionState.Canceled) }) return;
+            if (TakeRewards() || Effect is { IsCompleted:false } || ChoiceBots.Busy(player)) return;
+            if (visit.Screen!=null) Confirm(visit.Screen);
+            if (Game.IsChangingRooms || Game.IsCleaningUp || room is CombatRoom && CombatManager.Instance.IsInProgress) return;
+            if (Sphere!=null) { RevealSphere(Sphere); return; }
+            if (room!=null && CanProceed(room)) { NextAct(); return; }
             switch (room)
             {
                 case EventRoom when Event(): return;
                 case RestSiteRoom when Rest(): return;
-                case MerchantRoom when Shop(): return;
+                case MerchantRoom when !visit.LeftShop: Shop(); return;
                 case TreasureRoom when Chest(): return;
             }
             Route();
         }
 
-        public void RevealSphere(Divination sphere)
+        private void Confirm(Screen input)
         {
-            var game = sphere.Game;
-            if (game.IsFinished)
+            if (input.Sent is not {} sent || input.Plan is not {} plan) return;
+            input.Sent=null;
+            if (sent.Confirmed?.Invoke()==false)
             {
-                LocalPlayers.SendAs(player.NetId, sphere.Report);
-                Sphere = null;
+                Invalidate(input,"原版未确认 "+sent.Label);
                 return;
             }
-            if (sphere.Clicks.Count == 0)
+            Crew.Record(Slot,"已执行 "+sent.Label);
+            if (plan.Steps.Count!=0) return;
+            input.Plan=null;
+            plan.Answer.Complete(Slot);
+        }
+
+        private void Invalidate(Screen input,string reason)
+        {
+            Crew.Record(Slot,reason+"，剩余操作已撤销");
+            input.Sent=null;
+            input.Plan=null;
+            input.Buttons=null;
+            Crew.Get(Slot).Review=input;
+        }
+
+        private void Close(Screen? input)
+        {
+            if (input==null) return;
+            Crew.CancelDecision(Slot,input);
+            if (input.Plan is {Steps.Count:>0}) Crew.Record(Slot,"原版选项已关闭，未提交的步骤已取消");
+            input.Plan=null;
+        }
+
+        private Screen Open(string kind,int page=0)
+        {
+            var old=visit.Screen;
+            if (old!=null && old.Kind==kind && old.Page==page) return old;
+            Close(old);
+            return visit.Screen=new(kind,page);
+        }
+
+        // All ordinary rooms use this same ordered menu. A submitted vote
+        // changes the default need for input, never the player's continuation.
+        private void Play(Screen input,Func<Menu> menu,bool submitted=false)
+        {
+            bool revisit=Crew.Revisit(Slot,input);
+            if (submitted && input.Plan==null && !revisit) return;
+            if (input.Plan==null || revisit)
             {
-                if (!Crew.Decide(Slot, game, "sphere", () =>
-                    $"ROOM sphere slot={Slot} count={game.DivinationCount}\n{sphere.Board()}", out var text)) return;
-                var clicks = Parse<int[][]>(text);
-                if (!sphere.Valid(clicks))
+                string Prompt()
                 {
-                    Crew.Fail(Slot, "水晶球操作的坐标、工具或次数无效");
+                    var (caption,local,routes)=menu();
+                    input.Routes=routes;
+                    input.Buttons=[..local,..Potions()];
+                    int space=player.PotionSlots.Count(p=>p==null);
+                    var remaining=input.Plan==null ? "" : "\n待执行："+string.Join(" → ",
+                        input.Plan.Steps.Select(b=>b.Label).Append(input.Plan.Answer.Next))+"。keep 保留，新计划则替换。";
+                    return $"ROOM {input.Kind} slot={Slot} count={input.Buttons.Length}\n{caption} 空药水栏={space}，获得药水时需有空栏。\n"+
+                        string.Join('\n',input.Buttons.Select((b,i)=>(b,i)).Where(x=>!x.b.Ping)
+                            .Select(x=>$"{x.i} {x.b.Label}"+(x.b.EndsBatch ? " [最后一步]" : "")))+
+                        remaining+"\naction=[编号,...] 按序执行。";
+                }
+                if (!Crew.Decide(Slot,input,input.Kind,Prompt,["submit","observe"],out var answer,submitted || input.Plan!=null)) return;
+                var buttons=input.Buttons!;
+                input.Buttons=null;
+                var picks=Crew.ParseIndexes(answer.Action,1,buttons.Length,buttons.Length);
+                if (picks==null) { Crew.Fail(Slot,"请按当前菜单提交有效编号"); return; }
+                var steps=picks.Select(i=>buttons[i]).ToArray();
+                if (steps.SkipLast(1).Any(step=>step.EndsBatch))
+                {
+                    Crew.Fail(Slot,"离开当前页面后不能再操作原菜单");
                     return;
                 }
-                Crew.Get(Slot).Ready();
-                sphere.Clicks = new Queue<int[]>(clicks!);
+                input.Plan=new(new(steps),answer);
+                answer.Accept(Slot);
             }
-            var click = sphere.Clicks.Dequeue();
+            var button=input.Plan.Steps.Peek();
+            if (button.Ping && Godot.Time.GetTicksMsec()<pingAt) return;
+            if (button.Valid?.Invoke()==false)
+            {
+                Invalidate(input,"未执行，选项或资源已变化 "+button.Label);
+                return;
+            }
+            input.Sent=input.Plan.Steps.Dequeue();
+            try { button.Press(); }
+            catch
+            {
+                Invalidate(input,"发送操作失败 "+button.Label);
+                throw;
+            }
+        }
+
+        public void RevealSphere(Divination sphere)
+        {
+            var game=sphere.Game;
+            if (sphere.Plan is { Steps.Count:0 } done)
+            {
+                sphere.Plan=null;
+                done.Answer.Complete(Slot);
+            }
+            if (game.IsFinished)
+            {
+                Crew.CancelDecision(Slot,game);
+                LocalPlayers.SendAs(player.NetId,sphere.Report);
+                Sphere=null;
+                return;
+            }
+            if (sphere.Plan==null || Crew.Revisit(Slot,game))
+            {
+                if (!Crew.Decide(Slot,game,"sphere",()=>$"ROOM sphere slot={Slot} count={game.DivinationCount}\n{sphere.Board()}",
+                    ["observe"],out var answer,sphere.Plan!=null)) return;
+                int[][]? clicks;
+                try { clicks=answer.Action.Deserialize<int[][]>(); }
+                catch (JsonException) { clicks=null; }
+                if (!sphere.Valid(clicks))
+                {
+                    Crew.Fail(Slot,"水晶球操作的坐标、工具或次数无效");
+                    return;
+                }
+                sphere.Plan=new(new(clicks!),answer);
+                answer.Accept(Slot);
+            }
+            var click=sphere.Plan.Steps.Dequeue();
+            if (!sphere.Valid([click])) { sphere.Plan=null; Crew.Record(Slot,"格子已变化，剩余操作已撤销"); return; }
             game.SetTool((CrystalSphereMinigame.CrystalSphereToolType)click[2]);
-            Effect = game.CellClicked(game.cells[click[0], click[1]]);
+            Effect=game.CellClicked(game.cells[click[0],click[1]]);
         }
 
         private void Enqueue(GameAction action) => LocalPlayers.SendAs(player.NetId,
-            new RequestEnqueueActionMessage { location = Location, action = action.ToNetAction() });
+            new RequestEnqueueActionMessage { location=Location,action=action.ToNetAction() });
 
         private bool Follows(Follow flag)
         {
             if ((Crew.Config(Slot).Follow & flag)==0) return false;
+            Close(visit.Screen);
+            visit.Screen=null;
             Crew.Status(Slot,"等真人选择");
             return true;
         }
@@ -467,116 +600,170 @@ internal static class RoomBots
             .Where(p=>!LocalPlayers.IsSeat(p.NetId))
             .Select(p=>(vote(p),LocalPlayers.BelongsTo(player.NetId,p.NetId))));
 
+        private bool CanProceed(AbstractRoom room)
+        {
+            var run=player.RunState;
+            return ActReady(Game.ActChangeSynchronizer).Contains(true) ||
+                visit.Terminal!=null && (room.RoomType==RoomType.Boss || room.IsVictoryRoom)
+                && run.CurrentMapPoint==(run.Map.SecondBossMapPoint ?? run.Map.BossMapPoint);
+        }
+
+        private void NextAct()
+        {
+            var act=player.RunState.CurrentActIndex;
+            if (IsReady(player,act)) { Close(visit.Screen); return; }
+            Play(Open("act",act),()=>new("终局奖励已结算。准备后不可撤回。"+ReadyPlayers(),
+                [new("准备进入下一幕",()=>Enqueue(new VoteToMoveToNextActAction(player,act)),
+                    ()=>player.RunState.CurrentActIndex==act && !IsReady(player,act),()=>IsReady(player,act),true)]));
+            string ReadyPlayers()
+            {
+                var ready=ActReady(Game.ActChangeSynchronizer);
+                return "已准备 "+string.Join("、",player.RunState.Players.Where((p,i)=>ready[i]).Select(Crew.PlayerName));
+            }
+        }
+
         private void Route()
         {
-            var sync = Game.MapSelectionSynchronizer;
-            if (sync.GetVote(player) != null) return;
-            var run = player.RunState;
-            var humanVotes = run.Players.Where(p => !LocalPlayers.IsSeat(p.NetId)).Select(sync.GetVote)
-                .OfType<MapVote>().Where(v => v.mapGenerationCount == sync.MapGenerationCount).ToArray();
-            if (humanVotes.Length == 0 &&
-                NMapScreen.Instance is not { IsOpen: true, IsTravelEnabled: true, IsTraveling: false }) return;
-            var map = run.Map;
-            MapPoint[] points;
-            if (run.CurrentMapPoint is not { } from) points = [map.StartingMapPoint];
-            else if (from == map.BossMapPoint && map.SecondBossMapPoint != null) points = [map.SecondBossMapPoint];
-            else if (from.coord.row == map.GetRowCount() - 1) points = [map.BossMapPoint];
-            else points = MapTravel.GetTravelablePointsFrom(run, from).OrderBy(p => p.coord.col).ToArray();
-            if (points.Length == 0) return;
-            int index=0;
-            if (points.Length>1 && Follows(Follow.Route))
+            var sync=Game.MapSelectionSynchronizer;
+            var run=player.RunState;
+            if (MapClosed(sync)) { Close(visit.Screen); return; }
+            bool voted=ConfirmedDestination(player)!=null;
+            // Step has already yielded to every outstanding room input. After
+            // closing our own menu we needn't wait for another player's map UI.
+            if (visit.Room is CombatRoom { ShouldResumeParentEventAfterCombat:not false } &&
+                Game.DebugOnlyGetState() is {CurrentRoomCount:>1}) return;
+            if (!voted && visit.Screen==null && visit.Terminal==null && !visit.LeftShop &&
+                NMapScreen.Instance is not { IsOpen:true,IsTravelEnabled:true,IsTraveling:false } &&
+                !run.Players.Any(p=>!LocalPlayers.IsSeat(p.NetId) && ConfirmedDestination(p)!=null)) return;
+            var map=run.Map;
+            MapPoint[] Routes()
             {
-                var confirmed=MapVotes(sync);
-                index=HumanPick(p=>confirmed[run.GetPlayerSlotIndex(p)] is {} v && v.mapGenerationCount==sync.MapGenerationCount
-                    ? Array.FindIndex(points,x=>x.coord.Equals(v.coord)) : -1);
-                if (index<0) return;
+                if (run.CurrentMapPoint is not {} from) return [map.StartingMapPoint];
+                if (from==map.BossMapPoint && map.SecondBossMapPoint!=null) return [map.SecondBossMapPoint];
+                if (from.coord.row==map.GetRowCount()-1) return [map.BossMapPoint];
+                return MapTravel.GetTravelablePointsFrom(run,from).OrderBy(p=>p.coord.col).ToArray();
             }
-            else if (points.Length>1)
+            var location=run.MapLocation;
+            int generation=sync.MapGenerationCount;
+            void Vote(MapPoint? p) => Enqueue(new VoteForMapCoordAction(player,location,p==null ? null :
+                new MapVote { coord=p.coord,mapGenerationCount=generation }));
+            if (Follows(Follow.Route))
             {
-                if (!Plan("map", "地图", points, i =>
-                    $"{points[i].coord.col + 1}列 {points[i].PointType} → {string.Join(',', points[i].Children.Select(p => p.PointType))} 真人投票数 {humanVotes.Count(v => v.coord.Equals(points[i].coord))}",
-                    out var pick)) return;
-                index=pick[0];
+                if (voted) return;
+                var paths=Routes();
+                int index=paths.Length==1 ? 0 : HumanPick(p=>Array.IndexOf(paths,ConfirmedDestination(p)));
+                if (index>=0) Vote(paths[index]);
+                return;
             }
-            var vote = new MapVote { coord = points[index].coord, mapGenerationCount = sync.MapGenerationCount };
-            Enqueue(new VoteForMapCoordAction(player, run.MapLocation, vote));
-            Crew.Record(Slot, $"地图投票 · 第 {vote.coord.col + 1} 列");
-            Crew.Status(Slot, $"地图已投票 · 第 {vote.coord.col + 1} 列");
+            Play(Open("map",generation),()=>
+            {
+                var points=Routes();
+                bool Live()=>!MapClosed(sync) && run.MapLocation==location && sync.MapGenerationCount==generation;
+                var buttons=points.Select(p=>new Button($"投票 {p.coord.col+1}列 {p.PointType}（同位置标点编号 {points.Length+Array.IndexOf(points,p)}）",()=>Vote(p),
+                    ()=>Live() && Routes().Contains(p),()=>ConfirmedDestination(player)==p)).ToList();
+                var markers=points.Concat(map.GetAllMapPoints()).Distinct().ToArray();
+                var graph=Graph(markers,buttons.Count);
+                foreach (var p in markers)
+                    buttons.Add(new($"标点 {p.coord.row}行{p.coord.col+1}列",()=>{
+                        LocalPlayers.SendAs(player.NetId,new MapPingMessage { coord=p.coord });
+                        pingAt=Godot.Time.GetTicksMsec()+200;
+                    },Live,Ping:true));
+                if (voted) buttons.Add(new("撤票",()=>Vote(null),Live,()=>ConfirmedDestination(player)==null));
+                if (visit.LeftShop && visit.Room is MerchantRoom)
+                    buttons.Add(new("回商店（自动撤票）",()=>{ if (ConfirmedDestination(player)!=null) Vote(null); },Live,
+                        ()=>{
+                            if (ConfirmedDestination(player)!=null) return false;
+                            visit.LeftShop=false;
+                            return true;
+                        },true));
+                return new("地图。投票可改。标点也用 action，编号见 routes。",buttons,graph);
+            },voted);
         }
 
         private bool Event()
         {
-            var sync = Game.EventSynchronizer;
-            var model = sync.GetEventForPlayer(player);
+            var sync=Game.EventSynchronizer;
+            var model=sync.GetEventForPlayer(player);
             if (model.IsFinished) return false;
-            if (model.IsShared && sync.GetPlayerVote(player) != null) return true;
-            var options = model.CurrentOptions;
-            var choices = options.Where(o => !o.IsLocked && !o.IsProceed && !o.WasChosen).ToArray();
-            if (choices.Length == 0) return false;
-            uint index;
-            bool follow=model.IsShared && Follows(Follow.Event);
-            int vote=follow ? HumanPick(p=>sync.GetPlayerVote(p) is {} v ? (int)v : -1) : -1;
-            if (follow && vote<0) return true;
-            if (vote>=0 && vote<options.Count && choices.Contains(options[vote]))
+            bool shared=model.IsShared;
+            bool voted=shared && sync.GetPlayerVote(player)!=null;
+            var options=model.CurrentOptions;
+            var choices=options.Where(o=>!o.IsLocked && !o.IsProceed && !o.WasChosen).ToArray();
+            if (choices.Length==0) return false;
+            uint page=EventPage(sync);
+            void Select(uint index)
             {
-                index=(uint)vote;
-                Crew.Record(Slot,$"公共事件 {model.Id.Entry} 跟票 {index}");
-                Crew.Status(Slot,"公共事件已跟票");
+                if (shared)
+                    LocalPlayers.SendAs(player.NetId,new VotedForSharedEventOptionMessage
+                        {optionIndex=index,pageIndex=page,location=Location});
+                else
+                    LocalPlayers.SendAs(player.NetId,new OptionIndexChosenMessage
+                        {type=OptionIndexType.Event,optionIndex=index,location=Location});
             }
-            else
+            if (shared && Follows(Follow.Event))
             {
-                if (!Plan("event", "事件 " + model.Id.Entry, choices, i =>
-                    Describe(model, choices[i]) + (choices[i].WillKillPlayer?.Invoke(player) == true ? " 致死" : ""),
-                    out var pick)) return true;
-                index=(uint)options.ToList().IndexOf(choices[pick[0]]);
+                if (voted) return true;
+                int vote=HumanPick(p=>sync.GetPlayerVote(p) is {} v ? (int)v : -1);
+                if (vote<0) return true;
+                if (vote<options.Count && choices.Contains(options[vote]))
+                {
+                    Select((uint)vote);
+                    Crew.Record(Slot,$"公共事件 {model.Id.Entry} 提交跟票 {vote}");
+                    return true;
+                }
             }
-            if (model.IsShared)
-            {
-                var page = Traverse.Create(sync).Field<uint>("_pageIndex").Value;
-                LocalPlayers.SendAs(player.NetId, new VotedForSharedEventOptionMessage
-                { optionIndex = index, pageIndex = page, location = Location });
-            }
-            else
-                LocalPlayers.SendAs(player.NetId, new OptionIndexChosenMessage
-                { type = OptionIndexType.Event, optionIndex = index, location = Location });
+            Play(Open("event",(int)page),()=>{
+                var votes=shared ? " 同页可改票，-1 未投 "+
+                    string.Join(", ",player.RunState.Players.Select(p=>$"{Crew.PlayerName(p)}="+
+                        (sync.GetPlayerVote(p) is {} n && n<options.Count ? Array.IndexOf(choices,options[(int)n]) : -1))) : "";
+                var buttons=choices.Select(o=>{
+                    int i=options.ToList().IndexOf(o);
+                    return new Button(Describe(model,o)+(o.WillKillPlayer?.Invoke(player)==true ? " 致死" : ""),
+                        ()=>{ Effect=null; Select((uint)i); },
+                        ()=>!model.IsFinished && !o.IsLocked && !o.WasChosen && model.CurrentOptions.ElementAtOrDefault(i)==o && EventPage(sync)==page,
+                        ()=>shared ? EventPage(sync)!=page || sync.GetPlayerVote(player)==i : Effect?.IsCompletedSuccessfully==true,!shared);
+                });
+                return new("事件 "+model.Id.Entry+votes,buttons);
+            },voted);
             return true;
         }
 
         private bool Rest()
         {
-            var options = Game.RestSiteSynchronizer.GetOptionsForPlayer(player);
-            if (options.Count == 0) return false;
-            var choices = options.Where(o=>o.IsEnabled).ToArray();
-            if (!Plan("rest", "营火", choices, i =>
-                choices[i].OptionId + " " + Format(choices[i].Description),
-                out var pick, optional: true)) return true;
-            if (pick.Length == 0)
-                LocalPlayers.SendAs(player.NetId, new RestSiteSkippedMessage { Location = Location });
-            else
-                LocalPlayers.SendAs(player.NetId, new OptionIndexChosenMessage
-                { type = OptionIndexType.RestSite, optionIndex = (uint)options.ToList().IndexOf(choices[pick[0]]), location = Location });
+            var sync=Game.RestSiteSynchronizer;
+            var options=sync.GetOptionsForPlayer(player);
+            if (options.Count==0) return false;
+            Play(Open("rest"),()=>{
+                // Native options may survive a selection but move to another index.
+                var buttons=options.Where(o=>o.IsEnabled).Select(o=>{
+                    int Index()=>sync.GetOptionsForPlayer(player).ToList().IndexOf(o);
+                    return new Button(o.OptionId+" "+Format(o.Description),()=>{
+                        Effect=null;
+                        LocalPlayers.SendAs(player.NetId,new OptionIndexChosenMessage {
+                            type=OptionIndexType.RestSite,optionIndex=(uint)Index(),location=Location });
+                    },()=>o.IsEnabled && Index()>=0,
+                    ()=>Effect is Task<bool>{ IsCompletedSuccessfully:true,Result:true });
+                });
+                return new("营火",[..buttons,new("跳过营火",()=>LocalPlayers.SendAs(player.NetId,new RestSiteSkippedMessage { Location=Location }),
+                    Confirmed:()=>sync.GetOptionsForPlayer(player).Count==0,EndsBatch:true)]);
+            });
             return true;
         }
 
         private bool Chest()
         {
-            if (!visit.Opened)
-            {
-                OpenChest(player);
-                return true;
-            }
-            var sync = Game.TreasureRoomRelicSynchronizer;
-            if (sync.CurrentRelics is not { Count: > 0 } relics) return false;
-            if (sync.GetPlayerVote(player).voteReceived) return true;
-            int round = Traverse.Create(sync).Field<int>("_currentRound").Value;
-            int? index;
+            if (!visit.Opened) { OpenChest(player); return true; }
+            var sync=Game.TreasureRoomRelicSynchronizer;
+            if (sync.CurrentRelics is not { Count:>0 } relics) return false;
+            bool voted=sync.GetPlayerVote(player).voteReceived;
+            int round=ChestRound(sync);
+            void Pick(int? index)=>Enqueue(new PickRelicAction(player,index,round));
             if (Follows(Follow.Relic))
             {
-                // Sharing a human's index starts a fight. Pair the remaining seats
-                // with unclaimed relics in native order, without waiting on agents.
+                if (voted) return true;
                 var votes=RelicVotes(sync);
                 var players=player.RunState.Players;
-                int rank=0, self=player.RunState.GetPlayerSlotIndex(player);
+                int rank=0,self=player.RunState.GetPlayerSlotIndex(player);
                 for (int i=0;i<players.Count;i++)
                 {
                     if (votes[i].voteReceived) continue;
@@ -584,209 +771,129 @@ internal static class RoomBots
                     if (i<self) rank++;
                 }
                 var taken=votes.Where(v=>v.voteReceived && v.index.HasValue).Select(v=>v.index!.Value).ToHashSet();
-                index=Enumerable.Range(0,relics.Count).Where(i=>!taken.Contains(i)).Select(i=>(int?)i).ElementAtOrDefault(rank);
-                var result=index.HasValue ? relics[index.Value].Id.Entry : "无剩余";
-                Crew.Record(Slot,$"真人优先 · 宝箱投票 {result}");
-                Crew.Status(Slot,"宝箱已跟选");
-            }
-            else
-            {
-                if (!Plan("chest", "宝箱", relics.ToArray(), i =>
-                    $"{relics[i].Id.Entry} {Format(relics[i].DynamicDescription)}", out var pick, optional: true)) return true;
-                index=pick.Length==0 ? null : pick[0];
-            }
-            Enqueue(new PickRelicAction(player,index,round));
-            return true;
-        }
-
-        private Drop[] Drops()
-        {
-            if (player.HasOpenPotionSlots || !player.CanUseOrRemovePotions || CombatManager.Instance.IsInProgress) return [];
-            // NetDiscardPotionGameAction encodes the slot in four bits.
-            return player.PotionSlots.Take(16).Select((p, i) => p is { IsQueued: false } && p.Owner == player ?
-                new Drop(i, p) : null).OfType<Drop>().ToArray();
-        }
-
-        private void Discard(Drop drop)
-        {
-            if (!Drops().Contains(drop)) return; // slot changed, request a new observation
-            discarding = drop;
-            DiscardAction = null;
-            Enqueue(new DiscardPotionGameAction(player, (uint)drop.Slot, false));
-        }
-
-        private bool Shop()
-        {
-            if (visit.LeftShop) return false;
-            var stock = Game.MerchantSynchronizer.GetInventoryFor(player);
-            bool Available(MerchantEntry e) => e.Id != null && e.IsStocked && e.EnoughGold &&
-                (e is not MerchantPotionEntry || player.HasOpenPotionSlots) &&
-                (!stock.IsBlitzShop || stock.BlitzChoicesRemaining > 0);
-
-            if (visit.Buying is {} previous)
-            {
-                visit.Buying = null;
-                if (Effect is Task<bool> { IsCompletedSuccessfully: true, Result: true })
-                    Crew.Record(Slot, "已购 " + previous.Label);
-                else visit.Cart = null;
-            }
-            if (visit.Cart is not { Count: > 0 })
-            {
-                if (visit.Menu == null)
-                {
-                    var entries = stock.AllEntries.Where(e => e.Id != null && e.IsStocked).ToArray();
-                    var items = entries.Where(Available)
-                        .Select(e => new Listing(e, e.Id!.Value, e.Cost, Describe(e))).ToArray();
-                    visit.Menu = new(items, Drops(), string.Join("、", entries.Where(e => !Available(e)).Select(Describe)));
-                }
-                string label = stock.IsBlitzShop ? $"商店，最多还能买 {stock.BlitzChoicesRemaining} 件" : "商店";
-                if (!Pick("shop", label, ref visit.Menu, e => e.Label, true, out var plan)) return true;
-                if (plan.Length == 0)
-                {
-                    visit.LeftShop = true;
-                    return false;
-                }
-                visit.Cart = new Queue<Listing>(plan);
-            }
-
-            // Earlier purchases can grant gold, restock a slot or change prices.
-            // Never apply an old index to a replacement or precharge an entire batch.
-            var buy = visit.Cart.Dequeue();
-            if (!stock.AllEntries.Contains(buy.Entry) || !Available(buy.Entry) ||
-                buy.Entry.Id != buy.Id || buy.Entry.Cost != buy.Cost || Describe(buy.Entry) != buy.Label)
-            {
-                visit.Cart = null;
+                int? index=Enumerable.Range(0,relics.Count).Where(i=>!taken.Contains(i)).Select(i=>(int?)i).ElementAtOrDefault(rank);
+                Crew.Record(Slot,"真人优先 · 宝箱投票 "+(index.HasValue ? relics[index.Value].Id.Entry : "无剩余"));
+                Pick(index);
                 return true;
             }
-            visit.Buying = buy;
-            Effect = null;
-            LocalPlayers.SendAs(player.NetId, new MerchantEntryPurchasedMessage { Location = Location, id = buy.Id });
+            Play(Open("chest",round),()=>{
+                string Votes(Player p)
+                {
+                    var v=RelicVotes(sync)[p.RunState.GetPlayerSlotIndex(p)];
+                    return $"{Crew.PlayerName(p)}="+(v.voteReceived ? v.index?.ToString() ?? "放弃" : "未投");
+                }
+                Button Option(string label,int? i,RelicModel? relic)=>new(label,()=>Pick(i),
+                    ()=>ChestRound(sync)==round && (!i.HasValue || sync.CurrentRelics?.ElementAtOrDefault(i.Value)==relic),
+                    ()=>ChestRound(sync)!=round || sync.GetPlayerVote(player) is {voteReceived:true} v && v.index==i);
+                var buttons=relics.Select((r,i)=>Option(r.Id.Entry+" "+Format(r.DynamicDescription),i,r));
+                return new("宝箱。同轮可改票。遗物编号 "+string.Join(", ",player.RunState.Players.Select(Votes)),
+                    [..buttons,Option("放弃遗物",null,null)]);
+            },voted);
             return true;
+        }
+
+        private IEnumerable<Button> Potions()
+        {
+            if (!player.CanUseOrRemovePotions || CombatManager.Instance.IsInProgress) yield break;
+            for (int i=0;i<Math.Min(16,player.PotionSlots.Count);i++)
+            {
+                if (player.PotionSlots[i] is not { IsQueued:false } p || p.Owner!=player) continue;
+                int slot=i;
+                bool Present()=>!CombatManager.Instance.IsInProgress && player.CanUseOrRemovePotions &&
+                    player.PotionSlots.ElementAtOrDefault(slot)==p && !p.IsQueued;
+                bool Used()=>BottleAction is {State:GameActionState.Finished,Exception:null} && !player.PotionSlots.Contains(p);
+                yield return new($"丢弃栏位 {slot} 的 {p.Id.Entry}",()=>{
+                    BottleAction=null;
+                    Enqueue(new DiscardPotionGameAction(player,(uint)slot,false));
+                },Present,Used);
+                bool Usable(Player? target)=>Present() && !Game.IsPotionUseLocked && p.Usage==PotionUsage.AnyTime &&
+                    p.PassesCustomUsabilityCheck && p.IsValidTarget(target?.Creature);
+                Button Use(Player? target)=>new($"使用栏位 {slot} 的 {p.Id.Entry} → "+
+                    (target==null ? "无目标" : Crew.PlayerName(target))+" "+Format(p.DynamicDescription),()=>{
+                        BottleAction=null;
+                        Enqueue(new UsePotionAction(p,target?.Creature,false));
+                    },()=>Usable(target),Used);
+                if (Usable(null)) yield return Use(null);
+                else foreach (var target in player.RunState.Players)
+                    if (Usable(target)) yield return Use(target);
+            }
+        }
+
+        private void Shop()
+        {
+            Play(Open("shop"),()=>{
+                var stock=Game.MerchantSynchronizer.GetInventoryFor(player);
+                bool Affordable(MerchantEntry e)=>e.Id!=null && e.IsStocked && e.EnoughGold &&
+                    (!stock.IsBlitzShop || stock.BlitzChoicesRemaining>0);
+                var entries=stock.AllEntries.Where(e=>e.Id!=null && e.IsStocked).ToArray();
+                var buttons=entries.Where(Affordable).Select(e=>{
+                    uint id=e.Id!.Value;
+                    string label=Describe(e);
+                    return new Button(label,()=>{
+                        Effect=null;
+                        LocalPlayers.SendAs(player.NetId,new MerchantEntryPurchasedMessage { Location=Location,id=id });
+                    },()=>stock.AllEntries.Contains(e) && e.Id==id && Affordable(e) && Describe(e)==label &&
+                        (e is not MerchantPotionEntry || player.HasOpenPotionSlots),
+                        ()=>Effect is Task<bool>{ IsCompletedSuccessfully:true,Result:true });
+                });
+                string caption=stock.IsBlitzShop ? $"商店，最多还能买 {stock.BlitzChoicesRemaining} 件" : "商店";
+                var blocked=string.Join("、",entries.Where(e=>!Affordable(e)).Select(Describe));
+                if (blocked!="") caption+=" 当前不可选："+blocked;
+                return new(caption,[..buttons,new("离开商店",()=>visit.LeftShop=true,EndsBatch:true)]);
+            });
         }
 
         private bool TakeRewards()
         {
             while (Rewards.TryPeek(out var offer))
             {
+                if (offer.Taking is {IsCompleted:false}) return true;
+                Confirm(offer.Screen);
                 if (offer.Done.IsCompleted)
                 {
-                    if (offer.Menu != null) Crew.CancelDecision(Slot, offer.Menu);
+                    Close(offer.Screen);
                     Rewards.Pop();
                     continue;
                 }
-                if (offer.Taking is { IsCompleted: false }) return true;
-                var set = offer.Set;
+                var set=offer.Set;
                 if (set.AllRewardsSuccessfullySelected) return true;
-                bool Available(Reward reward) => !reward.SuccessfullySelected &&
-                    (reward is not PotionReward || player.HasOpenPotionSlots);
-                if (offer.Picks == null)
-                {
-                    offer.Menu ??= new(set.Rewards.Where(Available).ToArray(), Drops(),
-                        string.Join("、", set.Rewards.Where(r => !r.SuccessfullySelected && !Available(r)).Select(Describe)));
-                    if (!Pick("reward", "奖励", ref offer.Menu, Describe, !set.DisallowSkipping, out var plan)) return true;
-                    offer.Picks = new Queue<Reward>(plan);
-                }
-                if (offer.Picks.TryDequeue(out var reward))
-                {
-                    int index = set.Rewards.IndexOf(reward);
-                    if (index < 0 || !Available(reward))
-                    {
-                        offer.Picks = null;
-                        return true;
-                    }
-                    // A card reward opens a separate model decision in ChoiceBots.
-                    LocalPlayers.SendAs(player.NetId, new RewardSelectedMessage
-                    { location = Location, setId = set.Id, rewardIndex = index });
-                }
-                else if (set.DisallowSkipping)
-                {
-                    offer.Picks = null;
-                }
-                else
-                    LocalPlayers.SendAs(player.NetId, new RewardSetSkippedMessage { location = Location, setId = set.Id });
+                Play(offer.Screen,()=>{
+                    var buttons=set.Rewards.Where(r=>!r.SuccessfullySelected).Select(r=>new Button(Describe(r),()=>{
+                        offer.Taking=null;
+                        LocalPlayers.SendAs(player.NetId,new RewardSelectedMessage {
+                            location=Location,setId=set.Id,rewardIndex=set.Rewards.IndexOf(r) });
+                    },()=>set.Rewards.Contains(r) && !r.SuccessfullySelected && (r is not PotionReward || player.HasOpenPotionSlots),
+                        ()=>r.SuccessfullySelected)).ToList();
+                    if (!set.DisallowSkipping)
+                        buttons.Add(new("放弃剩余奖励",()=>LocalPlayers.SendAs(player.NetId,new RewardSetSkippedMessage {
+                            location=Location,setId=set.Id }),()=>!set.DisallowSkipping,()=>offer.Done.IsCompletedSuccessfully,true));
+                    return new("奖励",buttons);
+                });
                 return true;
             }
             return false;
         }
-
-        // A discard is its own native action. It never commits the player to
-        // a replacement, a purchase or skipping any reward.
-        private bool Pick<T>(string kind, string label, ref Menu<T>? current, Func<T, string> describe,
-            bool optional, out T[] picks)
-        {
-            picks = [];
-            var menu = current!;
-            int n = menu.Items.Length, count = n + menu.Drops.Length;
-            string Prompt()
-            {
-                string format = kind == "shop" ?
-                    "商品按数组顺序购买。本批买完或后续商品变化后更新商品列表。[] 表示离开商店。" :
-                    optional ? "奖励按数组顺序领取，未列出的奖励将放弃。[] 表示放弃全部。" :
-                    "奖励按数组顺序领取，所有可领奖励均为必选。";
-                if (menu.Drops.Length > 0)
-                    format += "丢弃药水时数组只能包含一个丢弃编号，丢弃后选项列表更新。";
-                var lines = menu.Items.Select((item, i) => $"{i} {describe(item)}")
-                    .Concat(menu.Drops.Select((d, i) => $"{n+i} 丢弃栏位 {d.Slot} 的 {d.Potion.Id.Entry}"));
-                var blocked = menu.Unavailable == "" ? "" : "\n当前不可选：" + menu.Unavailable;
-                return $"ROOM {kind} slot={Slot} count={count}\n{label}\n" + string.Join('\n', lines) + blocked +
-                    "\naction = [编号,...]，编号不可重复。" + format;
-            }
-            if (!Crew.Decide(Slot, menu, kind, Prompt, out var text)) return false;
-            current = null;
-            var plan = Crew.ParseIndexes(text, optional ? 0 : 1, Math.Max(n, 1), count);
-            if (plan is [var index] && index >= n)
-            {
-                Crew.Get(Slot).Ready();
-                Discard(menu.Drops[index - n]);
-                return false;
-            }
-            if (plan == null || plan.Any(i => i >= n) || !optional && plan.Length != n)
-            {
-                Crew.Fail(Slot, $"{label}选择无效");
-                return false;
-            }
-            Crew.Get(Slot).Ready();
-            picks = plan.Select(i => menu.Items[i]).ToArray();
-            return true;
-        }
-
-        private bool Plan(string key, string label, object[] choices, Func<int, string> describe,
-            out int[] result, bool optional = false)
-        {
-            result = [];
-            // An index refers to the whole ordered list, not just its first item.
-            if (visit.Choices==null || !visit.Choices.SequenceEqual(choices,ReferenceEqualityComparer.Instance))
-                visit.Choices=choices;
-            int count=choices.Length;
-            string Prompt() =>
-                $"ROOM {key} slot={Slot} count={count}\n{label}\n" +
-                string.Join('\n', Enumerable.Range(0, count).Select(i => $"{i} {describe(i)}")) +
-                "\naction = [编号]，单选。" + (optional ? "[] 表示放弃。" : "不可跳过。");
-            if (!Crew.Decide(Slot, visit.Choices, key, Prompt, out var text)) return false;
-            visit.Choices=null;
-            var picks = Crew.ParseIndexes(text, optional ? 0 : 1, 1, count);
-            if (picks == null)
-            {
-                Crew.Fail(Slot, $"{label}选择无效");
-                return false;
-            }
-            Crew.Get(Slot).Ready();
-            result = picks;
-            Crew.Status(Slot, label + " · " + (picks.Length == 0 ? "放弃" : string.Join(",", picks)));
-            return true;
-        }
     }
 
-    private static T? Parse<T>(string text) where T : class
+    internal static string? Routes(Player player) => For(player).Visit.Screen?.Routes;
+
+    private static string Graph(MapPoint[] markers,int first)
     {
-        try { return JsonSerializer.Deserialize<T>(text); }
-        catch (JsonException) { return null; }
+        static string At(MapPoint p)=>$"{p.coord.row}/{p.coord.col+1}";
+        return "标点编号 行/列 类型>后续坐标 "+string.Join(" | ",markers.Select((p,i)=>
+            $"{first+i} {At(p)} {p.PointType}>{string.Join(',',p.Children.Select(At))}"));
     }
 
     private static string Describe(Reward reward) =>
         reward.GetType().Name + " " + Format(reward.Description);
 
-    private static string Format(LocString? value)
+    internal static string CardText(CardModel card)
+    {
+        try { return card.GetDescriptionForPile(PileType.Deck); }
+        catch { return Format(card.Description); }
+    }
+
+    internal static string Format(LocString? value)
     {
         try { return value?.GetFormattedText() ?? ""; }
         catch (Exception) { return ""; }
@@ -808,9 +915,9 @@ internal static class RoomBots
 
     private static string Describe(MerchantEntry entry) => entry.Cost + "金币 " + (entry switch
     {
-        MerchantCardEntry c => "卡牌 " + c.CreationResult?.Card.Id.Entry,
-        MerchantPotionEntry p => "药水 " + p.Model?.Id.Entry,
-        MerchantRelicEntry r => "遗物 " + r.Model?.Id.Entry,
+        MerchantCardEntry c => "卡牌 " + (c.CreationResult?.Card is {} card ? card.Id.Entry+" "+CardText(card) : ""),
+        MerchantPotionEntry p => "药水 " + p.Model?.Id.Entry+" "+Format(p.Model?.DynamicDescription),
+        MerchantRelicEntry r => "遗物 " + r.Model?.Id.Entry+" "+Format(r.Model?.DynamicDescription),
         MerchantCardRemovalEntry => "移除卡牌",
         BlitzMerchantEntry b => $"{b.MerchantEntryType} {Format(b.Description)}",
         _ => entry.GetType().Name

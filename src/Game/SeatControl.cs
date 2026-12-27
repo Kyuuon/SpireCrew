@@ -209,6 +209,7 @@ internal static class SeatControl
             case ControlOp.Pause:
             case ControlOp.Resume:
                 if (state.Driver != 0 || (!owner && state.Granted != sender)) return;
+                msg.User = sender;
                 break;
             default:
                 return;
@@ -243,6 +244,7 @@ internal static class SeatControl
                 var seat = Crew.Get(slot);
                 seat.Chat?.Cancel();
                 seat.StopDecision();
+                seat.ReleaseInput();
                 CombatBots.HandOff(player);
                 RoomBots.Handoff(player);
                 Surrendered[msg.Seat] = Environment.TickCount64 + 8000;
@@ -280,7 +282,10 @@ internal static class SeatControl
             case ControlOp.Resume:
                 bool pause = msg.Op == ControlOp.Pause;
                 Seats[msg.Seat] = current with { Paused = pause };
-                if (owner && Crew.Paused(slot) != pause) Crew.Pause(slot, pause);
+                // A granted player's /go also wakes a seat that chose to wait.
+                // The owner's local command was already applied before sending.
+                if (owner && (Crew.Paused(slot) != pause || !pause && msg.User != net.NetId))
+                    Crew.Pause(slot, pause);
                 break;
         }
         if (current.Driver != 0 && Driver(slot) == 0)

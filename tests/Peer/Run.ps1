@@ -137,7 +137,7 @@ try {
     } elseif ($Control) {
         Write-Output "PASS. Each peer controlled one of $Bots seats, rejected the other peer's seat and restored the original hand. Both agents resumed in the same session."
     } else {
-        Write-Output "PASS. $Bots separate agent sessions, forced map travel without inference, incremental action results, local chat, explicit pass, delayed replies and matching token totals."
+        Write-Output "PASS. $Bots separate agent sessions, confirmed map choices, incremental action results, local chat, explicit pass, delayed replies and matching token totals."
     }
     Write-Output 'All seats played and move history, HP, block and energy matched across three rounds.'
 } finally {

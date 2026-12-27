@@ -53,9 +53,22 @@ internal static class Crew {
     public static void TurnEnded(int slot, double seconds) => throw new Exception();
     public static void Record(int i, string fact) => throw new Exception();
     public static void CancelDecision(int i, object source) => throw new Exception();
-    public static bool Decide(int i, object source, string kind, Func<string> describe, out string action) => throw new Exception();
+    public static string PlayerName(Player p) => throw new Exception();
+    public static void TeamActed(Player actor,string fact) => throw new Exception();
+    public static bool Revisit(int i,object source) => throw new Exception();
+    public sealed record Batch<T>(Queue<T> Steps,Decision Answer);
+    public sealed record Decision(string Next,System.Text.Json.JsonElement Action) {
+        public void Accept(int i) => throw new Exception();
+        public void Complete(int i,bool closed=false) => throw new Exception();
+    }
+    public static bool Decide(int i,object source,string kind,Func<string> describe,string[] next,out Decision action,bool keep=false,Func<System.Text.Json.JsonElement,bool>? idle=null) => throw new Exception();
 }
 public static class TargetChecks {
+    private static Queue<(int,int)>? Parse(string? text, Option[] options) {
+        if (string.IsNullOrEmpty(text)) return null;
+        try { return CombatBots.Parse(System.Text.Json.JsonSerializer.Deserialize<System.Text.Json.JsonElement>(text),options); }
+        catch (System.Text.Json.JsonException) { return null; }
+    }
     public static void Run() {
         // Only IDs and playability matter. No game entities need construction.
         var before = new Option(null!, new() { [2]=null, [7]=null }, true);

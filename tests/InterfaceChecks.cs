@@ -117,10 +117,13 @@ internal static partial class CrewPanel
         Click(hearTeam);
         startDelay.EmitSignal(OptionButton.SignalName.ItemSelected,3);
         playDelay.EmitSignal(OptionButton.SignalName.ItemSelected,1);
-        Check(Crew.Config(1) is {ViewHands:true,HearTeam:false,StartDelayMs:5000,PlayDelayMs:300}
-            && Crew.Config(2) is {ViewHands:false,HearTeam:true,StartDelayMs:3000,PlayDelayMs:600},"per-seat context and pacing");
+        Check(maxWait.IsVisibleInTree() && WaitLimits[maxWait.Selected]==5000,"default active wait limit");
+        maxWait.EmitSignal(OptionButton.SignalName.ItemSelected,1);
+        Changed(); Update();
+        Check(Crew.Config(1) is {ViewHands:true,HearTeam:false,StartDelayMs:5000,PlayDelayMs:300,MaxWaitMs:2000}
+            && Crew.Config(2) is {ViewHands:false,HearTeam:true,StartDelayMs:3000,PlayDelayMs:600,MaxWaitMs:5000},"independent per-seat wait limit, context and pacing");
         await Shot("agent");
-        Crew.Save(1,Crew.Config(1) with {ViewHands=false,HearTeam=true,StartDelayMs=3000,PlayDelayMs=600});
+        Crew.Save(1,Crew.Config(1) with {ViewHands=false,HearTeam=true,StartDelayMs=3000,PlayDelayMs=600,MaxWaitMs=5000});
         Changed(); Update();
         Tap(follow[Follow.Route]);
         Tap(follow[Follow.Event]);

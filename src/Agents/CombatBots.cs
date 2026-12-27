@@ -32,8 +32,7 @@ internal static class CombatBots
 
     private static CombatManager Combat => CombatManager.Instance;
     private static ActionQueueSynchronizer Sync => RunManager.Instance.ActionQueueSynchronizer;
-    private static ActionQueueSet? observedQueue;
-    private static void StateChanged(CombatState _)
+    internal static void StateChanged(CombatState _)
     {
         // The game coalesces hand, cost, energy, power and creature changes.
         // A player waiting for teammates doesn't have to rebuild a hand every frame.
@@ -42,29 +41,18 @@ internal static class CombatBots
 
     // The client sends a request, then receives a different GameAction from the
     // host. The native queue raises this even for a play it immediately cancels.
-    private static void Enqueued(GameAction action)
+    internal static void Enqueued(GameAction action)
     {
-        if (action is not (PlayCardAction or UsePotionAction or EndPlayerTurnAction or UndoEndPlayerTurnAction) ||
-            !LocalPlayers.IsSeat(action.OwnerId)) return;
+        if (action is not (PlayCardAction or UsePotionAction or DiscardPotionGameAction { WasEnqueuedInCombat:true } or EndPlayerTurnAction or UndoEndPlayerTurnAction)) return;
+        if (!LocalPlayers.IsSeat(action.OwnerId)) return;
         if (RunManager.Instance.DebugOnlyGetState()?.GetPlayer(action.OwnerId) is { } player &&
             Turns.TryGetValue(player, out var turn) && turn.Current) turn.Accept(action);
-    }
-
-    private static void ObserveQueue()
-    {
-        var queue = RunManager.Instance.ActionQueueSet;
-        if (observedQueue == queue) return;
-        if (observedQueue != null) observedQueue.ActionEnqueued -= Enqueued;
-        else Combat.StateTracker.CombatStateChanged += StateChanged;
-        observedQueue = queue;
-        queue.ActionEnqueued += Enqueued;
     }
 
     public static void HandOff(Player player)
     {
         if (!LocalPlayers.IsSeat(player.NetId)) return;
         if (Turns.TryGetValue(player, out var turn)) turn.Pause();
-        if (player.PlayerCombatState != null) ObserveQueue();
     }
 
     // Phase two requires a network acknowledgement even from dead or skipped players.
@@ -78,11 +66,11 @@ internal static class CombatBots
     }
 
 
-    [HarmonyPostfix, HarmonyPatch(typeof(CombatManager), nameof(CombatManager.SetReadyToEndTurn))]
-    private static void Ended(Player player)
+    internal static void Ended(Player player,bool canBackOut)
     {
+        Crew.TeamActed(player,canBackOut ? "结束了回合" : "结束了回合（不可撤回）");
         if (!Turns.TryGetValue(player, out var turn) || !turn.Current || turn.Finished) return;
-        turn.Finished = true;
+        turn.ConfirmEnd();
         turn.Cancel();
         if (!turn.Counted)
         {
@@ -99,12 +87,6 @@ internal static class CombatBots
 
     public static void Reset()
     {
-        if (observedQueue != null)
-        {
-            observedQueue.ActionEnqueued -= Enqueued;
-            Combat.StateTracker.CombatStateChanged -= StateChanged;
-        }
-        observedQueue = null;
         foreach (var t in Turns.Values) t.Cancel();
         Turns.Clear();
     }
@@ -124,7 +106,6 @@ internal static class CombatBots
         {
             turn?.Cancel();
             if (Combat.IsPlayerReadyToEndTurn(player)) return;
-            ObserveQueue();
             Turns[player] = turn = new Turn(player);
         }
         if (Manual.Controls(player.NetId))
@@ -154,11 +135,11 @@ internal static class CombatBots
         private Option[] options = [];
         private Option[]? atEnd;
         private long lastPlay;
-        private Queue<(int Index, int Target)>? plan;
-        private readonly HashSet<AbstractModel> remaining = new(ReferenceEqualityComparer.Instance);
+        private Crew.Batch<(int Index, int Target)>? plan;
+        private Option[] snapshot = [];
         private readonly List<string> executed = [];
 
-        private static string Name(AbstractModel item)
+        internal static string Name(AbstractModel item)
         {
             var name = Text(() => item is CardModel c ? c.Title : ((PotionModel)item).Title.GetFormattedText());
             return name.Length > 0 ? name : item.Id.Entry;
@@ -173,34 +154,44 @@ internal static class CombatBots
                 done += $"已提交「{move.Name}」，等待执行结果。";
             if (Crew.Paused(Slot)) return done + "已暂停，等你指令。";
             if (plan == null) return done+"尚未确定计划。";
-            if (plan.Count == 0) return done+"计划结束回合。";
-            return done + "接下来计划打「" + string.Join(" → ", plan.Select(m => Name(options[m.Index].Item))) + "」。";
+            if (plan.Steps.Count == 0) return done+"本批结束后 "+plan.Answer.Next;
+            var remaining=plan.Steps.Select(m => $"{options[m.Index].Label}(target={m.Target})");
+            return done+"待执行「"+string.Join(" → ",remaining)+"」，随后 "+plan.Answer.Next+"。";
         }
 
         public Option[] Options() => Capture(player);
 
-        public void ReplacePlan(Option[] available,string answer)
+        public void ConfirmEnd()
         {
-            if (Finished || Ending || !Current || Manual.Controls(player.NetId) || Crew.Paused(Slot)) return;
-            Cancel();
-            // Invalid at decision time is a model error. A legal move that
-            // becomes stale while the team plays needs a fresh snapshot.
-            if (Parse(answer, available) is not { } moves)
+            Finished=true;
+            if (Ending && plan?.Answer.Next=="end_turn") plan.Answer.Complete(Slot);
+            plan=null;
+        }
+
+        private bool Decide(bool ended=false)
+        {
+            static bool Undo(JsonElement action)=>action.ValueKind==JsonValueKind.Object &&
+                action.TryGetProperty("undoEnd",out var undo) && undo.ValueKind==JsonValueKind.True;
+            static bool Idle(JsonElement action)=>action.ValueKind==JsonValueKind.Object && !Undo(action) &&
+                action.TryGetProperty("plays",out var plays) && plays.ValueKind==JsonValueKind.Array && plays.GetArrayLength()==0;
+            if (!Crew.Decide(Slot,this,"combat",Request,["end_turn","observe"],out var answer,plan!=null || ended,Idle)) return false;
+            var moves=Parse(answer.Action,snapshot);
+            if (moves==null || Undo(answer.Action)!=ended || moves.Count==0 && !ended && answer.Next!="end_turn")
             {
-                Fail("模型返回的战斗计划无效");
-                return;
+                Fail(ended ? "已经结束。继续出牌需要 undoEnd=true，维持结束用 keep。" : "战斗计划无效，observe 需要先行动");
+                return false;
             }
-            options=available;
-            plan=moves;
-            Crew.Get(Slot).Ready();
+            options=snapshot;
+            plan=new(moves,answer);
+            answer.Accept(Slot);
             Crew.Status(Slot,"计划就绪");
-            remaining.Clear();
-            foreach (var option in options) remaining.Add(option.Item);
+            if (ended) Dispatch(new UndoEndPlayerTurnAction(player,Number));
+            return true;
         }
 
         private void Fail(string reason)
         {
-            Pause();
+            plan=null;
             Crew.Fail(Slot, reason);
         }
 
@@ -208,29 +199,32 @@ internal static class CombatBots
 
         public void Pause()
         {
-            Cancel();
             plan = null;
             atEnd = null;
         }
 
         private string Request()
         {
-            options = Options();
-            return Prompt + Describe(player, options);
+            snapshot=Options();
+            return Prompt+(Combat.IsPlayerReadyToEndTurn(player)
+                ? "已结束，可撤回。undoEnd=true 时先撤回再按 plays 执行。空 plays + keep 保持结束。\n"
+                : "尚未结束，undoEnd=false。\n")+Reply()+"\n"+Describe(player,snapshot);
         }
 
-        // A teammate can grant energy even after the seat has clicked End Turn.
-        // Only reopen our own automatic end. A manual end or forced skip is final.
+        // New resources allow the player to reconsider, but the player owns Undo.
         private void CheckSupport()
         {
-            if (atEnd == null || !Recheck || !Combat.CanUnEndTurn(player) || Combat.AllPlayersReadyToEndTurn()) return;
-            Recheck = false;
-            var live = Options();
-            var before = atEnd;
-            atEnd = live;
-            if (!live.Any(o => o.Item is CardModel && o.NewOpportunity(before))) return;
-            atEnd = null;
-            Dispatch(new UndoEndPlayerTurnAction(player, Number));
+            if (!Combat.CanUnEndTurn(player) || Combat.AllPlayersReadyToEndTurn()) return;
+            if (!Crew.Revisit(Slot,this))
+            {
+                if (atEnd==null || !Recheck) return;
+                Recheck=false;
+                var live=Options();
+                var before=atEnd;
+                atEnd=live;
+                if (!live.Any(o => o.NewOpportunity(before))) return;
+            }
+            Decide(ended:true);
         }
 
         public void Step()
@@ -248,14 +242,18 @@ internal static class CombatBots
                 if (pending.State is not (GameActionState.Finished or GameActionState.Canceled)) return;
                 var completed = pending;
                 pending = null;
-                if (completed is UndoEndPlayerTurnAction && Combat.IsPlayerReadyToEndTurn(player)) return;
+                if (completed is UndoEndPlayerTurnAction && Combat.IsPlayerReadyToEndTurn(player))
+                {
+                    Fail("撤回结束未生效，本批未执行");
+                    return;
+                }
                 if (completed.Exception != null)
                 {
                     Fail("游戏执行战斗动作失败");
                     return;
                 }
                 if (completed.State == GameActionState.Canceled ||
-                    completed is PlayCardAction or UsePotionAction && !Executed(completed))
+                    completed is PlayCardAction or UsePotionAction or DiscardPotionGameAction && !Executed(completed))
                 {
                     // Never resubmit a canceled action on the same snapshot.
                     if (dispatched is not { } moveSent ||
@@ -277,54 +275,40 @@ internal static class CombatBots
             }
             if (Finished)
             {
-                Finished = false;
-                atEnd = null;
-                plan = null;
-                Crew.Record(Slot, $"turn={Number} resumed; check current hand and resources");
+                Finished=false;
+                atEnd=null;
+                Crew.Record(Slot,$"turn={Number} resumed");
             }
-            if (plan == null)
+            if (plan is { Steps.Count:0 } && plan.Answer.Next!="end_turn")
             {
-                if (!Crew.Decide(Slot, this, "combat", Request, out var answer)) return;
-                ReplacePlan(options, answer);
-                if (plan == null) return;
+                plan.Answer.Complete(Slot);
+                plan=null;
             }
+            if ((plan==null || Crew.Revisit(Slot,this)) && !Decide()) return;
+            if (plan==null) return;
             var config = Crew.Config(Slot);
             var first = lastPlay == 0;
             var wait = first ? config.StartDelayMs : config.PlayDelayMs;
             if (Environment.TickCount64 - (first ? Started : lastPlay) < wait &&
                 !Pacing.HumansDone(RunManager.Instance.DebugOnlyGetState())) return;
-            var live = Options();
-            if (live.Any(o => !remaining.Contains(o.Item) || o.NewOpportunity(options)))
-            {
-                plan = null;
-                return;
-            }
-            if (!plan.TryDequeue(out var move))
+            if (!plan.Steps.TryDequeue(out var move))
             {
                 dispatched = null;
-                atEnd = live;
+                atEnd = Options();
                 Recheck = true;
                 Dispatch(new EndPlayerTurnAction(player, Number));
                 return;
             }
-            var item = options[move.Index].Item;
-            var current = live.FirstOrDefault(o => ReferenceEquals(o.Item, item));
-            if (current == null || !current.TryTarget(move.Target, out var target))
+            var selected=options[move.Index];
+            var item=selected.Item;
+            if (selected.Resolve(player,move.Target) is not {} action)
             {
+                Crew.Record(Slot,$"未执行 {item.Id.Entry}，牌、药水、资源或目标已变化。剩余操作已撤销。");
                 plan = null;
                 return;
             }
-            GameAction action;
-            if (item is CardModel card && card.CanPlayTargeting(target)) action = new PlayCardAction(card, target);
-            else if (item is PotionModel potion) action = new UsePotionAction(potion, target, true);
-            else
-            {
-                Fail("游戏无法执行指定目标的动作");
-                return;
-            }
-            remaining.Remove(item);
             lastPlay = Environment.TickCount64;
-            var name = Name(item);
+            var name = selected.Label;
             dispatched = (item, name, move.Target);
             Dispatch(action);
             Crew.Status(Slot, $"模型 · {name}");
@@ -339,7 +323,6 @@ internal static class CombatBots
                 return;
             }
             var game = RunManager.Instance;
-            ObserveQueue();
             var request = new RequestEnqueueActionMessage {
                 location = game.RunLocationTargetedBuffer.CurrentLocation, action = action.ToNetAction()
             };
@@ -361,6 +344,7 @@ internal static class CombatBots
             // A human may queue several actions or hand the seat back while
             // the host is still echoing them. Wait for each actual result.
             if (!manual.Add(action)) return;
+            Cancel();
             Pause();
             var potion = action is UsePotionAction use ? player.GetPotionAtSlotIndex((int)use.PotionIndex) : null;
             action.AfterFinished += Done;
@@ -396,7 +380,7 @@ internal static class CombatBots
         // game then finishes the action without entering the card's effect.
         private static bool Executed(GameAction action) =>
             action.State == GameActionState.Finished && action.Exception == null &&
-            action is PlayCardAction { PlayerChoiceContext: not null } or UsePotionAction { PlayerChoiceContext: not null };
+            action is PlayCardAction { PlayerChoiceContext: not null } or UsePotionAction { PlayerChoiceContext: not null } or DiscardPotionGameAction;
 
         private void Resolved(GameAction action)
         {
@@ -409,30 +393,28 @@ internal static class CombatBots
             if (Executed(action))
             {
                 executed.Add(move.Name);
-                outcome = card ? "played" : "used";
+                outcome = card ? "played" : action is DiscardPotionGameAction ? "discarded" : "used";
             }
             Crew.Record(Slot, $"turn={Number} {outcome} {(card ? "card" : "potion")}={move.Item.Id.Entry} target={move.Target}");
         }
     }
 
-    private const string Prompt = "combat actions: {\"plays\":[[index,targetCombatId],...]} in play order. " +
+    private const string Prompt = "combat actions: plays=[[index,targetCombatId],...] in play order. " +
         "Indexes are unique. Each target belongs to its index's targets (-1 = untargeted/self). " +
-        "Each play must be legal when executed. The turn ends after the list. {\"plays\":[]} ends it immediately.\n";
+        "end_turn ends after plays. Empty plays + end_turn passes.\n";
 
-    internal static Queue<(int Index, int Target)>? Parse(string? answer, Option[] options)
+    internal static Queue<(int Index, int Target)>? Parse(JsonElement answer, Option[] options)
     {
-        if (string.IsNullOrWhiteSpace(answer)) return null;
         try
         {
-            using var doc = JsonDocument.Parse(answer);
-            if (doc.RootElement.ValueKind != JsonValueKind.Object ||
-                doc.RootElement.EnumerateObject().Count(x => x.NameEquals("plays")) != 1 ||
-                !doc.RootElement.TryGetProperty("plays", out var moves) || moves.ValueKind != JsonValueKind.Array || moves.GetArrayLength() > options.Length) return null;
+            if (answer.ValueKind != JsonValueKind.Object ||
+                answer.EnumerateObject().Count(x => x.NameEquals("plays")) != 1 ||
+                !answer.TryGetProperty("plays", out var moves) || moves.ValueKind != JsonValueKind.Array || moves.GetArrayLength() > options.Length) return null;
             Queue<(int Index, int Target)> plan = new();
             foreach (var pair in moves.EnumerateArray())
             {
                 if (pair.ValueKind != JsonValueKind.Array || pair.GetArrayLength() != 2 || !pair[0].TryGetInt32(out var index) ||
-                    index < 0 || index >= options.Length || plan.Any(x => x.Index == index) || !pair[1].TryGetInt32(out var target)) return null;
+                    index < 0 || index >= options.Length || plan.Any(x => x.Index == index || options[index].Item!=null && ReferenceEquals(options[x.Index].Item,options[index].Item)) || !pair[1].TryGetInt32(out var target)) return null;
                 // A prior move might supply the energy needed by a later card.
                 if (plan.Count == 0 ? !options[index].TryTarget(target, out _) : !options[index].Targets.ContainsKey(target))
                     return null;
@@ -447,15 +429,35 @@ internal static class CombatBots
         p.Owner.CanUseOrRemovePotions && !RunManager.Instance.IsPotionUseLocked && !p.IsQueued && p.PassesCustomUsabilityCheck;
 
     internal sealed record Option(AbstractModel Item, Dictionary<int, Creature?> Targets, bool Playable,
-        int Cost = 0, int StarCost = 0, int Energy = 0, int Stars = 0)
+        int Cost = 0, int StarCost = 0, int Energy = 0, int Stars = 0, int DiscardSlot = -1)
     {
+        public string Label => (DiscardSlot>=0 ? "丢弃" : "")+Turn.Name(Item);
         public bool TryTarget(int id, out Creature? target) => Targets.TryGetValue(id, out target) && Playable;
+
+        // Recheck only the selected object against the game, after preceding
+        // effects have settled. A replacement in the same slot is never equivalent.
+        public GameAction? Resolve(Player player,int id)
+        {
+            if (!Targets.TryGetValue(id,out var target)) return null;
+            if (DiscardSlot>=0)
+                return player.CanUseOrRemovePotions && Item is PotionModel {IsQueued:false} p &&
+                    p.Owner==player && player.PotionSlots.ElementAtOrDefault(DiscardSlot)==p
+                    ? new DiscardPotionGameAction(player,(uint)DiscardSlot,true) : null;
+            if (!CombatBots.Targets(player,Item).Any(t=>t.Id==id && t.Target==target)) return null;
+            return Item switch {
+                CardModel c when player.PlayerCombatState!.Hand.Cards.Contains(c) && c.CanPlayTargeting(target)
+                    => new PlayCardAction(c,target),
+                PotionModel bottle when player.Potions.Contains(bottle) && Usable(bottle)
+                    => new UsePotionAction(bottle,target,true),
+                _=>null
+            };
+        }
 
         // CardModel is mutable, so compare against the actual values at decision time.
         public bool NewOpportunity(Option[] previous)
         {
-            if (!Playable || Targets.Count == 0) return false;
-            var old = previous.FirstOrDefault(o => ReferenceEquals(o.Item, Item));
+            if (!Playable || Targets.Count == 0 || DiscardSlot>=0) return false;
+            var old = previous.FirstOrDefault(o => ReferenceEquals(o.Item, Item) && o.DiscardSlot==DiscardSlot);
             return old == null || !old.Playable || Targets.Keys.Any(id => !old.Targets.ContainsKey(id)) ||
                 Cost < old.Cost || StarCost < old.StarCost ||
                 Energy > old.Energy && Cost > 0 || Stars > old.Stars && StarCost > 0;
@@ -478,6 +480,10 @@ internal static class CombatBots
             }
             catch (Exception ex) { SpireCrewMod.Warn("读取战斗选项 " + item.Id.Entry, ex); }
         }
+        if (player.CanUseOrRemovePotions)
+            for (int i=0;i<Math.Min(player.PotionSlots.Count,16);i++)
+                if (player.PotionSlots[i] is { IsQueued:false } potion && potion.Owner==player)
+                    options.Add(new(potion,new(){[-1]=null},true,DiscardSlot:i));
         return options.ToArray();
     }
 
@@ -518,7 +524,7 @@ internal static class CombatBots
     private static void DescribeAlly(StringBuilder b, Player ally)
     {
         if (ally.PlayerCombatState is not { } state) return;
-        b.Append($" energy={state.Energy} stars={state.Stars} ready={Combat.IsPlayerReadyToEndTurn(ally)}");
+        b.Append($" energy={state.Energy} stars={state.Stars}");
         b.Append(" hand (for coordination only)=[");
         foreach (var card in state.Hand.Cards)
         {
@@ -546,10 +552,17 @@ internal static class CombatBots
         {
             var role = c == player.Creature ? "self" : c.IsEnemy ? "enemy" : c.IsPet ? "pet" : "ally";
             b.Append($"\n{role}={c.CombatId} {c.ModelId.Entry}");
+            if (c.Player is {} owner) b.Append($" player={Crew.PlayerName(owner)}");
+            if (c.IsEnemy && MegaCrit.Sts2.Core.Nodes.Rooms.NCombatRoom.Instance?.GetCreatureNode(c) is {} node)
+                b.Append($" screenX={(int)node.GlobalPosition.X}");
             if (c != player.Creature) b.Append($" {c.CurrentHp}/{c.MaxHp}");
             b.Append($" block={c.Block}");
-            if (c.Powers.Count > 0) b.Append(' ').AppendJoin(',', c.Powers.Select(p => $"{p.Id.Entry}:{p.Amount}"));
-            if (viewHands && c != player.Creature && c.IsPlayer && c.Player is { } ally) DescribeAlly(b, ally);
+            if (c.Powers.Count > 0) b.Append(' ').AppendJoin(',', c.Powers.Where(p=>p.IsVisible).Select(p => $"{p.Id.Entry}:{p.Amount}"));
+            if (c != player.Creature && c.IsPlayer && c.Player is { } ally)
+            {
+                b.Append($" ready={Combat.IsPlayerReadyToEndTurn(ally)}");
+                if (viewHands) DescribeAlly(b,ally);
+            }
             if (!c.IsEnemy) continue;
             if (!c.IsHittable || !Hook.ShouldAllowTargeting(combat, c, out _)) b.Append(" untargetable");
             foreach (var intent in c.Monster!.NextMove.Intents)
@@ -561,6 +574,11 @@ internal static class CombatBots
             var ids = option.Targets.Count == 0 ? "none" : string.Join(',', option.Targets.Keys);
             if (option.Item is PotionModel p)
             {
+                if (option.DiscardSlot>=0)
+                {
+                    b.Append($"\n{i} DISCARD POTION {p.Id.Entry} slot={option.DiscardSlot} targets=-1");
+                    continue;
+                }
                 b.Append($"\n{i} POTION {p.Id.Entry} {p.TargetType} targets={ids} {Text(() => p.DynamicDescription.GetFormattedText())}");
                 continue;
             }
