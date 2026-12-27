@@ -2,14 +2,14 @@
 
 《杀戮尖塔 2》联机 Mod。房主和加入者都能添加自己的 Agent。每个 Agent 占一个玩家位置，在游戏中出牌、投票、选奖励。全真人房间可单独使用队伍聊天。
 
-## 推荐下载 · [0.8.5](https://github.com/Kyuuon/SpireCrew/releases/tag/v0.8.5)
+## 推荐下载 · [0.8.6](https://github.com/Kyuuon/SpireCrew/releases/tag/v0.8.6)
 
-- **每位真人玩家**可在 [Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3863522536) 订阅，或手动安装 [0.8.5 联机包](https://github.com/Kyuuon/SpireCrew/releases/download/v0.8.5/SpireCrew-0.8.5.zip)。每台电脑只启用一份。
-- **想添加 Agent 的玩家**还需下载 [0.8.5 配套玩家程序](https://github.com/Kyuuon/SpireCrew/releases/download/v0.8.5/SpireCrew-Player-0.8.5.zip)。全真人队伍只装联机包即可。
+- **每位真人玩家**可在 [Steam 创意工坊](https://steamcommunity.com/sharedfiles/filedetails/?id=3863522536) 订阅，或手动安装 [0.8.6 联机包](https://github.com/Kyuuon/SpireCrew/releases/download/v0.8.6/SpireCrew-0.8.6.zip)。每台电脑只启用一份。
+- **想添加 Agent 的玩家**还需下载 [0.8.6 配套玩家程序](https://github.com/Kyuuon/SpireCrew/releases/download/v0.8.6/SpireCrew-Player-0.8.6.zip)。全真人队伍只装联机包即可。
 
-开局前请全队在 **F7 → 显示** 底部核对构建号，应为 **0.8.5 · 381b69d8**。
+开局前请全队在 **F7 → 显示** 底部核对构建号，应为 **0.8.6 · d6dd9295**。
 
-[0.8.5 安装和使用说明](https://github.com/Kyuuon/SpireCrew/blob/v0.8.5/README.md) · [0.8.5 源码](https://github.com/Kyuuon/SpireCrew/tree/v0.8.5)
+[0.8.6 安装和使用说明](https://github.com/Kyuuon/SpireCrew/blob/v0.8.6/README.md) · [0.8.6 源码](https://github.com/Kyuuon/SpireCrew/tree/v0.8.6)
 
 ---
 
