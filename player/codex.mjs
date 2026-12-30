@@ -5,13 +5,16 @@ import { isAbsolute, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline'
 import { cli, cliEnv } from './cli.mjs'
 
-function launch({ home, cwd }) {
+function launch({ home, cwd, gateways = [] }) {
   if (!home || !cwd || !isAbsolute(home) || !isAbsolute(cwd) ||
       resolve(home).toLowerCase() === join(homedir(), '.codex').toLowerCase()) {
     throw new Error('请指定玩家专用的 Codex 目录和工作目录')
   }
   const { file, args } = cli()
   const env = cliEnv(home)
+  for (const { provider, key } of gateways) {
+    if (provider.env_key) env[provider.env_key] = key
+  }
   if (env.CODEX_HOME !== home) throw new Error('未指定专用 Codex 目录')
   mkdirSync(home, { recursive: true })
   mkdirSync(cwd, { recursive: true })
@@ -83,6 +86,8 @@ const instructions = [
 
 export class CodexPlayer {
   #open
+  #openai
+  #routes = new Map()
   #child
   #ready
   #closed = false
@@ -90,20 +95,38 @@ export class CodexPlayer {
   #pending = new Map()
   #seats = new Map()
   #turns = new Map()
-  #window = []
-  #cooldownUntil = 0
+  #openaiRate = { window: [], cooldownUntil: 0 }
   #lastStats = null
 
-  constructor(options, open = launch) { this.#open = () => open(options) }
+  constructor(options, open = launch) {
+    this.#open = () => open(options)
+    this.#openai = options.openai !== false
+    // The game persists the picker id, not its position or display name.
+    const gateways = options.gateways ?? []
+    for (const gateway of gateways) {
+      if (!gateway.id || gateway.id === 'openai') throw new Error('网关标识无效或与内置提供商冲突')
+      const name = gateway.provider.name
+      const label = gateways.some(g => g !== gateway && g.provider.name === name) ? `${name} (${gateway.id})` : name
+      // All seats and models on this provider share one retry window.
+      const rate = { window: [], cooldownUntil: 0 }
+      for (const model of gateway.models) {
+        const id = `@${encodeURIComponent(gateway.id)}/${model}`
+        this.#routes.set(id, { gateway, model, rate, spec: {
+          id, label: `${model} · ${label}`, efforts: [], defaultEffort: '',
+          tiers: ['default'], tierLabels: { default: '标准' }
+        } })
+      }
+    }
+  }
 
   get lastStats() { return this.#lastStats }
 
-  #prune(now = Date.now()) {
-    while (this.#window.length && this.#window[0] <= now - 61_000) this.#window.shift()
-    return this.#window.length
+  #prune({ window }, now = Date.now()) {
+    while (window.length && window[0] <= now - 61_000) window.shift()
+    return window.length
   }
 
-  #retryDelay(error, now = Date.now()) {
+  #retryDelay(error, { window }, now) {
     const detail = [error?.message, error?.additionalDetails].filter(Boolean).join(' ')
     const match = /(?:in|delay[=:\s]+|after)\s*(\d+(?:\.\d+)?)\s*(ms|s|sec|seconds)\b/i.exec(detail)
     const explicit = match ? Number(match[1]) * (match[2].toLowerCase() === 'ms' ? 1 : 1000) : 0
@@ -115,13 +138,13 @@ export class CodexPlayer {
     const rateLimited = info === 'rateLimitExceeded' || code === 429 ||
       /\b429\b|rate[ _-]?limit|too many requests|retry_limit/i.test(detail)
     if (explicit > 0) return { delayMs: Math.min(65_000, Math.max(1_000, Math.ceil(explicit))), rateLimited }
-    if (rateLimited && this.#window.length)
-      return { delayMs: Math.min(62_000, Math.max(5_000, this.#window[0] + 61_000 - now)), rateLimited: true }
+    if (rateLimited && window.length)
+      return { delayMs: Math.min(62_000, Math.max(5_000, window[0] + 61_000 - now)), rateLimited: true }
     return { delayMs: rateLimited ? 30_000 : 15_000, rateLimited }
   }
 
-  #waitCooldown(signal, onRetry) {
-    const remain = this.#cooldownUntil - Date.now()
+  #waitCooldown(rate, signal, onRetry) {
+    const remain = rate.cooldownUntil - Date.now()
     if (remain <= 0) return Promise.resolve()
     signal.throwIfAborted()
     onRetry?.(remain + 18_000)
@@ -148,7 +171,7 @@ export class CodexPlayer {
     })
     lines.once('close', fail)
     this.#ready = this.#rpc('initialize', {
-      clientInfo: { name: 'spirecrew', version: '1.0.0' }, capabilities: { experimentalApi: true }
+      clientInfo: { name: 'spirecrew', version: '0.8.6' }, capabilities: { experimentalApi: true }
     }).then(() => this.#write({ method: 'initialized', params: {} }))
       .catch(e => { fail(); throw e })
     return this.#ready
@@ -199,10 +222,10 @@ export class CodexPlayer {
       case 'error':
         if (p.willRetry) {
           const now = Date.now()
-          this.#prune(now)
-          const { delayMs, rateLimited } = this.#retryDelay(p.error, now)
+          this.#prune(turn.rate, now)
+          const { delayMs, rateLimited } = this.#retryDelay(p.error, turn.rate, now)
           turn.retries = (turn.retries ?? 0) + 1
-          if (rateLimited) this.#cooldownUntil = Math.max(this.#cooldownUntil, now + delayMs)
+          if (rateLimited) turn.rate.cooldownUntil = Math.max(turn.rate.cooldownUntil, now + delayMs)
           turn.onRetry?.(delayMs + 18_000)
         }
         break
@@ -220,24 +243,28 @@ export class CodexPlayer {
   }
 
   async models() {
-    if (!await this.signedIn()) throw new Error('请先为 Codex 玩家登录')
     const models = []
-    let cursor
-    do {
-      const page = await this.#rpc('model/list', { cursor, includeHidden: false })
-      models.push(...page.data.filter(m => !m.hidden).map(spec))
-      cursor = page.nextCursor
-    } while (cursor)
+    if (this.#openai && await this.signedIn()) {
+      let cursor
+      do {
+        const page = await this.#rpc('model/list', { modelProvider: 'openai', cursor, includeHidden: false })
+        models.push(...page.data.filter(m => !m.hidden).map(spec))
+        cursor = page.nextCursor
+      } while (cursor)
+    } else if (!this.#routes.size) throw new Error('请先为 Codex 玩家登录')
+    for (const route of this.#routes.values()) models.push(route.spec)
     return models
   }
 
-  async #start(seat, model, effort, tier) {
+  async #start(seat, gateway, model, effort, tier) {
+    const modelProvider = gateway?.id ?? 'openai'
     const info = await this.#rpc('thread/start', {
-      model, serviceTier: tier, allowProviderModelFallback: false, ephemeral: true,
+      modelProvider, model, serviceTier: tier, allowProviderModelFallback: false, ephemeral: true,
       sandbox: 'read-only', approvalPolicy: 'never', environments: [], dynamicTools: [],
       selectedCapabilityRoots: [],
       baseInstructions: instructions,
       config: {
+        ...(gateway ? { model_providers: { [gateway.id]: gateway.provider } } : {}),
         model_reasoning_effort: effort, mcp_servers: {}, include_environment_context: false,
         include_apps_instructions: false, include_collaboration_mode_instructions: false
       }
@@ -245,27 +272,42 @@ export class CodexPlayer {
     const { thread, sandbox } = info
     if (!thread.ephemeral || thread.environments?.length !== 0 || sandbox?.type !== 'readOnly' ||
         sandbox.networkAccess !== false || info.approvalPolicy !== 'never' ||
-        info.model !== model || (effort && info.reasoningEffort !== effort) ||
+        thread.modelProvider !== modelProvider || info.model !== model || (effort && info.reasoningEffort !== effort) ||
         (tier !== 'default' && info.serviceTier !== tier)) {
       this.#rpc('thread/unsubscribe', { threadId: thread.id }).catch(() => {})
       throw new Error('Codex 未接受隔离或模型设置，请检查 CLI 版本')
     }
+    seat.provider = modelProvider
+    seat.total = undefined
     seat.reference = {}
     seat.id = thread.id
   }
 
-  async #run(seat, { model, effort, tier, prompt, reference, outputSchema, onRetry }, signal) {
+  async #run(seat, { model: selected, effort, tier, prompt, reference, outputSchema, onRetry }, signal) {
     signal.throwIfAborted()
+    const route = this.#routes.get(selected)
+    if (!route && (!this.#openai || !selected || selected.startsWith('@')))
+      throw new Error('模型未启用，请重新选择')
+    const provider = route?.gateway.id ?? 'openai'
+    const model = route?.model ?? selected
+    if (route) { effort = undefined; tier = 'default' }
     await this.#connect()
     signal.throwIfAborted()
-    if (!seat.id) await this.#start(seat, model, effort || undefined, tier || 'default')
-    await this.#waitCooldown(signal, onRetry)
+    // F7 can change providers without ending the seat. A thread is bound
+    // to its original provider, so only switch here, inside the seat FIFO.
+    if (seat.id && seat.provider !== provider) {
+      this.#rpc('thread/unsubscribe', { threadId: seat.id }).catch(() => {})
+      seat.id = undefined
+    }
+    if (!seat.id) await this.#start(seat, route?.gateway, model, effort || undefined, tier || 'default')
+    const rate = route?.rate ?? this.#openaiRate
+    await this.#waitCooldown(rate, signal, onRetry)
     signal.throwIfAborted()
     // Compare only against observations actually delivered to this thread.
     const changes = Object.entries(reference ?? {}).filter(([key,value]) => value && value !== seat.reference[key])
     const input = [...changes.map(([key,value]) => key + '=' + value), prompt].join('\n')
     const threadId = seat.id
-    const turn = { ...Promise.withResolvers(), model, early: [], retries: 0, onRetry }
+    const turn = { ...Promise.withResolvers(), model, rate, early: [], retries: 0, onRetry }
     this.#turns.set(threadId, turn)
     let timer
     const interrupt = () => {
@@ -274,8 +316,8 @@ export class CodexPlayer {
     }
     try {
       const sentAt = Date.now()
-      this.#prune(sentAt)
-      this.#window.push(sentAt)
+      this.#prune(rate, sentAt)
+      rate.window.push(sentAt)
       const ack = await this.#rpc('turn/start', {
         threadId, model, effort: effort || undefined, serviceTierForTurn: tier || 'default',
         environments: [], outputSchema, input: [{ type: 'text', text: input }]
@@ -296,11 +338,11 @@ export class CodexPlayer {
       }
       const used = usage(seat, turn.snapshot)
       const text = turn.text || done.items?.findLast(isFinal)?.text
-      this.#lastStats = { retries: turn.retries, window60s: this.#prune() }
+      this.#lastStats = { retries: turn.retries, window60s: this.#prune(rate) }
       if (done.status !== 'completed' || !text)
         throw Object.assign(new Error('Codex 未返回完整回答'), { usage: used })
       for (const [key,value] of changes) seat.reference[key] = value
-      return { text, model: turn.model, usage: used }
+      return { text, model: route && turn.model === model ? selected : turn.model, usage: used }
     } finally {
       clearTimeout(timer)
       signal.removeEventListener('abort', interrupt)

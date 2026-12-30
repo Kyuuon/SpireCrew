@@ -6,7 +6,7 @@ import { setImmediate } from 'node:timers/promises'
 import { CodexPlayer } from '../codex.mjs'
 
 // A deterministic JSONL peer. No CLI process, login or model is used.
-function mock(t, options = {}) {
+function mock(t, options = {}, config = {}) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), kill() { this.stdout.end() }
   })
@@ -15,7 +15,7 @@ function mock(t, options = {}) {
   const send = message => child.stdout.write(JSON.stringify(message) + '\n')
   const event = (method, params) => send({ method, params })
   const ack = (id, result) => send({ id, result })
-  const player = new CodexPlayer({}, () => child)
+  const player = new CodexPlayer(config, () => child)
   t.after(() => player.close())
   child.stdin.on('data', raw => {
     const msg = JSON.parse(raw)
@@ -27,7 +27,7 @@ function mock(t, options = {}) {
     if (method === 'thread/start') return ack(id, {
       model: p.model, reasoningEffort: p.config.model_reasoning_effort, serviceTier: p.serviceTier,
       approvalPolicy: p.approvalPolicy, sandbox: { type: 'readOnly', networkAccess: false },
-      thread: { id: 's' + calls(method).length, ephemeral: true, environments: [] }
+      thread: { id: 's' + calls(method).length, modelProvider: p.modelProvider, ephemeral: true, environments: [] }
     })
     if (method === 'turn/start') return ack(id, { turn: { id: 't' + calls(method).length } })
     ack(id, {})
@@ -46,6 +46,79 @@ function mock(t, options = {}) {
 }
 
 const seat = { session: 'game-1/seat-1', model: 'alpha', effort: 'low', tier: 'default', prompt: 'first' }
+
+const gateways = ['a','b'].map(id => ({
+  id, models: ['alpha', 'org/beta'], provider: {
+    name: 'Gateway ' + id, base_url: `https://${id}.example.com/v1`, wire_api: 'responses', env_key: 'TEST_' + id
+  }
+}))
+
+test('gateway-only catalog works without login and rejects stale or disabled choices', async t => {
+  const { player, calls } = mock(t, {}, { openai: false, gateways })
+  const catalog = await player.models()
+  assert.deepEqual(catalog.map(m => m.id), ['@a/alpha','@a/org/beta','@b/alpha','@b/org/beta'])
+  assert.deepEqual(catalog[0], { id: '@a/alpha', label: 'alpha · Gateway a', efforts: [],
+    defaultEffort: '', tiers: ['default'], tierLabels: { default: '标准' } })
+  assert.doesNotMatch(JSON.stringify(catalog), /TEST_|example.com/)
+  await assert.rejects(player.play(seat), /未启用/)
+  assert.equal(calls('account/read').length, 0)
+  assert.equal(calls('model/list').length, 0)
+  const guest = mock(t, { 'account/read': ({ id }, ack) => ack(id, { account:null }) }, { gateways })
+  assert.deepEqual(await guest.player.models(), catalog)
+  for (const model of ['@old/alpha', '@a/not-selected'])
+    await assert.rejects(guest.player.play({ ...seat, model }), /未启用/)
+  assert.equal(guest.calls('thread/start').length, 0)
+})
+
+test('gateways with identical names and models remain distinguishable in F7', async t => {
+  const same = gateways.map(g => ({ ...g, provider: { ...g.provider, name: 'Local' } }))
+  const { player } = mock(t, {}, { openai: false, gateways: same })
+  const models = await player.models()
+  assert.notEqual(models[0].label, models[2].label)
+  assert.throws(() => new CodexPlayer({ gateways: [{ ...same[0], id: 'openai' }] }), /冲突/)
+})
+
+test('switching provider starts a clean thread, switching models on one gateway keeps its thread', async t => {
+  const { player, calls, usage, finish } = mock(t, {
+    'model/list': ({ id }, ack) => ack(id, { data: [{model:'alpha', supportedReasoningEfforts:[]}] })
+  }, { gateways })
+  assert.equal((await player.models())[0].id, 'alpha')
+  assert.equal(calls('model/list')[0].params.modelProvider, 'openai')
+  const choices = ['alpha','@a/alpha','@a/org/beta','@b/alpha','alpha']
+  const pending = choices.map(model => player.play({ ...seat, model, reference: { loadout:'deck', routes:'map' } }))
+  for (const [i, work] of pending.entries()) {
+    await setImmediate()
+    assert.equal(calls('turn/start').length, i + 1)
+    const p = calls('turn/start')[i].params
+    assert.equal(p.threadId, ['s1','s2','s2','s3','s4'][i])
+    assert.equal(p.model, i === 2 ? 'org/beta' : 'alpha')
+    assert.equal(p.input[0].text, i === 2 ? 'first' : 'loadout=deck\nroutes=map\nfirst')
+    assert.equal(p.effort, choices[i].startsWith('@') ? undefined : 'low')
+    usage(p.threadId,'t'+(i+1), 10*(i+1), 2)
+    finish(p.threadId,'t'+(i+1),'ok')
+    const answer = await work
+    assert.equal(answer.usage.total, i === 2 ? 10 : 10*(i+1)+2)
+    assert.equal(answer.model, choices[i])
+  }
+  const threads = calls('thread/start').map(m => m.params)
+  assert.deepEqual(threads.map(p => p.modelProvider), ['openai','a','b','openai'])
+  assert.deepEqual(threads.map(p => p.config.model_providers),
+    [undefined, {a: gateways[0].provider}, {b: gateways[1].provider}, undefined])
+  assert.ok(threads.every(p => p.allowProviderModelFallback === false))
+  assert.deepEqual(calls('thread/unsubscribe').map(m => m.params.threadId), ['s1','s2','s3'])
+})
+
+test('a provider mismatch is refused before sending the prompt', async t => {
+  const { player, calls } = mock(t, {
+    'thread/start': ({ id }, ack) => ack(id, {
+      model: 'alpha', sandbox: { type: 'readOnly', networkAccess: false }, approvalPolicy: 'never',
+      thread: { id:'wrong', modelProvider:'openai', ephemeral:true, environments:[] }
+    })
+  }, { gateways })
+  await assert.rejects(player.play({ ...seat, model:'@a/alpha' }), /隔离/)
+  assert.equal(calls('turn/start').length, 0)
+  assert.deepEqual(calls('thread/unsubscribe')[0].params, { threadId:'wrong' })
+})
 
 test('account gate and current paginated model capabilities', async t => {
   const { player, calls } = mock(t, {
@@ -238,4 +311,32 @@ test('rate-limit retry notification extends caller deadline and paces sibling se
   finish('s1', 't1', 'recovered')
   assert.equal((await one).text, 'recovered')
   assert.equal(player.lastStats.retries, 1)
+})
+
+test('a rate-limited gateway paces its other models but leaves other providers running', async t => {
+  const { player, calls, event, finish } = mock(t, {}, { gateways })
+  const first = player.play({ ...seat, model:'@a/alpha' })
+  await setImmediate()
+  event('error', { threadId:'s1', turnId:'t1', willRetry:true, error:{ message:'429' } })
+  const controller = new AbortController()
+  t.after(() => controller.abort())
+  const delays = []
+  const second = player.play({ ...seat, session:'second', model:'@a/org/beta',
+    signal:controller.signal, onRetry:ms=>delays.push(ms) })
+  const other = player.play({ ...seat, session:'other', model:'@b/alpha' })
+  const official = player.play({ ...seat, session:'official' })
+  await setImmediate()
+  assert.deepEqual(calls('turn/start').map(m=>m.params.threadId), ['s1','s3','s4'])
+  assert.equal(delays.length, 1)
+  controller.abort()
+  await assert.rejects(second, { name:'AbortError' })
+  finish('s3','t2','gateway b')
+  assert.equal((await other).text, 'gateway b')
+  assert.equal(player.lastStats.window60s, 1)
+  finish('s4','t3','official')
+  assert.equal((await official).text, 'official')
+  assert.equal(player.lastStats.window60s, 1)
+  finish('s1','t1','gateway a')
+  await first
+  assert.deepEqual(player.lastStats, { retries:1, window60s:1 })
 })

@@ -4,6 +4,8 @@ import { delimiter, isAbsolute, join } from 'node:path'
 // On Windows the npm .cmd/.ps1 shims require a shell. Run the package's own
 // entry point using the same Node executable as this player.
 export function cli() {
+  if (process.execPath === join(import.meta.dirname, 'node.exe'))
+    return { file: join(import.meta.dirname, 'codex.exe'), args: [] }
   const dirs = (process.env.PATH || '').split(delimiter)
   if (process.env.APPDATA) dirs.unshift(join(process.env.APPDATA, 'npm'))
   for (const entry of new Set(dirs)) {

@@ -94,7 +94,7 @@ export async function connect(socket, player, trace) {
     } catch (error) {
       if (!controller.signal.aborted && observation)
         trace?.({ seat: observation.seat, kind: observation.kind, trigger: summarizeTrigger(observation), error: error?.message, ...player.lastStats })
-      reply = { error: 'Codex 请求失败，请检查登录、模型或额度', usage: error.usage }
+      reply = { error: 'Codex 请求失败，请检查登录、网关、模型或额度', usage: error.usage }
     } finally {
       calls.delete(id)
     }
@@ -114,8 +114,9 @@ export async function connect(socket, player, trace) {
   }
 }
 
-export async function serve({ home, cwd }) {
-  const player = new CodexPlayer({ home, cwd })
+export async function serve(options) {
+  const player = new CodexPlayer(options)
+  const { home } = options
   const traceFile = home ? join(dirname(home), 'Logs', 'requests.jsonl') : null
   const trace = traceFile ? entry => {
     try {
